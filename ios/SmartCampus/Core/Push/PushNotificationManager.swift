@@ -14,6 +14,17 @@ enum PushDestination: Equatable, Hashable {
     case parentChildLeaves(studentId: Int?)
 }
 
+/// 带唯一事件 ID 的导航请求，确保连续点击同类推送时 SwiftUI onChange 每次都能可靠触发
+struct PushNavigationEvent: Equatable, Identifiable {
+    let id: UUID
+    let destination: PushDestination
+
+    init(destination: PushDestination, id: UUID = UUID()) {
+        self.id = id
+        self.destination = destination
+    }
+}
+
 /// 原生 APNs 推送与应用内通知状态管理器（终态架构：无推送证书时仍支持完整设备注册与 App 内消息中心，配置证书后自动升级为系统锁屏推送）
 @MainActor
 @Observable
@@ -30,8 +41,10 @@ final class PushNotificationManager: NSObject {
     var lastSyncedAt: Date?
     var isSyncing: Bool = false
     var unreadCount: Int = 0
-    var pendingDestination: PushDestination?
+    var pendingNavigation: PushNavigationEvent?
 
+    private var lastHandledNotificationId: Int?
+    private var lastHandledAt: Date?
     private var pendingTokenContinuation: CheckedContinuation<String?, Never>?
 
     /// 读取安装包内 embedded.mobileprovision 中的 aps-environment，精准区分开发(sandbox)与生产环境
@@ -252,49 +265,132 @@ final class PushNotificationManager: NSObject {
         }
     }
 
+    func clearPendingNavigation() {
+        pendingNavigation = nil
+    }
+
     func handleDeepLink(route: String?, type: String?, studentId: Int? = nil) {
-        switch route ?? type {
-        case "parent_child_leaves", "parent_leave_submitted", "parent_leave_approved", "parent_leave_rejected":
-            pendingDestination = .parentChildLeaves(studentId: studentId)
-        case "parent_child_attendance", "parent_attendance_marked", "parent_evening_study_alert":
-            pendingDestination = .parentChildAttendance(studentId: studentId)
-        case "leave_approvals", "leave_submitted":
-            pendingDestination = .leaveApprovals
-        case "leave_history", "leave_approved", "leave_rejected":
-            pendingDestination = .leaveHistory
-        case "student_dashboard", "attendance_alert":
-            pendingDestination = .studentDashboard
-        default:
-            pendingDestination = .notifications
+        let cleanRoute = route?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanType = type?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let destination = resolveDestination(
+            route: (cleanRoute?.isEmpty == false) ? cleanRoute : nil,
+            type: (cleanType?.isEmpty == false) ? cleanType : nil,
+            studentId: studentId
+        )
+        pendingNavigation = PushNavigationEvent(destination: destination)
+    }
+
+    /// 统一解析 APNs userInfo（兼容 Push Relay 嵌套 data、直连 APNs 顶层字段、NSDictionary 桥接与冷启动 launchOptions）
+    func handleRemoteNotificationUserInfo(_ userInfo: [AnyHashable: Any]) {
+        let dataDict = Self.extractDataDictionary(from: userInfo)
+        let notificationId = Self.extractInt(from: dataDict?["notification_id"] ?? userInfo["notification_id"])
+
+        // 防止冷启动 launchOptions 与 didReceive 对同一条通知在 1.5 秒内重复触发两次
+        if let nid = notificationId,
+           nid == lastHandledNotificationId,
+           let lastAt = lastHandledAt,
+           Date().timeIntervalSince(lastAt) < 1.5 {
+            return
         }
+        lastHandledNotificationId = notificationId
+        lastHandledAt = Date()
+
+        let route = Self.extractNonEmptyString(dataDict?["route"]) ?? Self.extractNonEmptyString(userInfo["route"])
+        let type = Self.extractNonEmptyString(dataDict?["type"]) ?? Self.extractNonEmptyString(userInfo["type"])
+        let studentId = Self.extractInt(from: dataDict?["student_id"] ?? userInfo["student_id"])
+
+        // 兜底：若极少数场景缺失 route/type 但携带请假审批上下文（leave_request_id 且无 decision），识别为请假审批
+        var effectiveRoute = route
+        if effectiveRoute == nil && type == nil {
+            let hasLeaveRequestId = Self.extractInt(from: dataDict?["leave_request_id"] ?? userInfo["leave_request_id"]) != nil
+            let hasDecision = Self.extractNonEmptyString(dataDict?["decision"] ?? userInfo["decision"]) != nil
+            if hasLeaveRequestId && !hasDecision {
+                effectiveRoute = "leave_approvals"
+            } else if let aps = userInfo["aps"] as? [AnyHashable: Any],
+                      let alert = aps["alert"] as? [AnyHashable: Any],
+                      let title = alert["title"] as? String,
+                      title.contains("待审批") {
+                effectiveRoute = "leave_approvals"
+            }
+        }
+
+        handleDeepLink(route: effectiveRoute, type: type, studentId: studentId)
+        Task { await self.refreshUnreadCount() }
+    }
+
+    private func resolveDestination(route: String?, type: String?, studentId: Int?) -> PushDestination {
+        for key in [route, type].compactMap({ $0 }) {
+            switch key {
+            case "parent_child_leaves", "parent_leave_submitted", "parent_leave_approved", "parent_leave_rejected":
+                return .parentChildLeaves(studentId: studentId)
+            case "parent_child_attendance", "parent_attendance_marked", "parent_evening_study_alert":
+                return .parentChildAttendance(studentId: studentId)
+            case "leave_approvals", "leave_submitted":
+                return .leaveApprovals
+            case "leave_history", "leave_approved", "leave_rejected":
+                return .leaveHistory
+            case "student_dashboard", "attendance_alert":
+                return .studentDashboard
+            case "notifications":
+                return .notifications
+            default:
+                continue
+            }
+        }
+        return .notifications
+    }
+
+    private static func extractDataDictionary(from userInfo: [AnyHashable: Any]) -> [AnyHashable: Any]? {
+        if let dict = userInfo["data"] as? [AnyHashable: Any] {
+            return dict
+        }
+        if let jsonString = userInfo["data"] as? String,
+           let raw = jsonString.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: raw) as? [AnyHashable: Any] {
+            return parsed
+        }
+        return nil
+    }
+
+    private static func extractNonEmptyString(_ value: Any?) -> String? {
+        guard let str = value as? String else { return nil }
+        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func extractInt(from value: Any?) -> Int? {
+        if let intVal = value as? Int { return intVal }
+        if let numVal = value as? NSNumber { return numVal.intValue }
+        if let strVal = value as? String { return Int(strVal.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
     }
 }
 
 extension PushNotificationManager: UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        willPresent notification: UNNotification
-    ) async -> UNNotificationPresentationOptions {
-        _ = await MainActor.run {
-            Task { await self.refreshUnreadCount() }
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        Task { @MainActor in
+            await self.refreshUnreadCount()
         }
-        return [.banner, .sound, .badge]
+        completionHandler([.banner, .sound, .badge])
     }
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
-        didReceive response: UNNotificationResponse
-    ) async {
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        guard response.actionIdentifier != UNNotificationDismissActionIdentifier else {
+            completionHandler()
+            return
+        }
         let userInfo = response.notification.request.content.userInfo
-        let dataDict = userInfo["data"] as? [String: Any]
-        let route = dataDict?["route"] as? String
-        let type = (userInfo["type"] as? String) ?? (dataDict?["type"] as? String)
-        let rawStudentId = dataDict?["student_id"]
-        let studentId: Int? = (rawStudentId as? Int) ?? (rawStudentId as? String).flatMap(Int.init)
-
-        await MainActor.run {
-            self.handleDeepLink(route: route, type: type, studentId: studentId)
-            Task { await self.refreshUnreadCount() }
+        Task { @MainActor in
+            self.handleRemoteNotificationUserInfo(userInfo)
+            completionHandler()
         }
     }
 }

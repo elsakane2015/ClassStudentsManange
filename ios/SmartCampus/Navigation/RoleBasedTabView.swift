@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 根据登录用户角色与 RBAC 权限动态组装 iOS 原生底部 TabView，并响应推送 Deep Link 路由
 struct RoleBasedTabView: View {
@@ -6,7 +7,9 @@ struct RoleBasedTabView: View {
 
     @State private var pushManager = PushNotificationManager.shared
     @State private var selectedTab: AppTab = .home
+    @State private var hasAppliedInitialTab: Bool = false
     @State private var approvalsWeekTrigger: Int = 0
+    @State private var approvalsPushTrigger: Int = 0
     @State private var classAdminLeaveSegment: ClassAdminLeaveHubView.Segment = .approvals
     @State private var parentFocusedStudentId: Int? = nil
 
@@ -35,12 +38,40 @@ struct RoleBasedTabView: View {
             }
         }
         .onAppear {
-            selectedTab = defaultTab
+            if !hasAppliedInitialTab {
+                hasAppliedInitialTab = true
+                if let event = pushManager.pendingNavigation {
+                    consumePendingNavigation(event)
+                } else {
+                    selectedTab = defaultTab
+                }
+            } else if let event = pushManager.pendingNavigation {
+                consumePendingNavigation(event)
+            }
         }
-        .onChange(of: pushManager.pendingDestination) { _, destination in
-            guard let destination else { return }
-            route(to: destination)
-            pushManager.pendingDestination = nil
+        .onChange(of: pushManager.pendingNavigation, initial: true) { _, event in
+            guard let event else { return }
+            hasAppliedInitialTab = true
+            consumePendingNavigation(event)
+        }
+    }
+
+    private func consumePendingNavigation(_ event: PushNavigationEvent) {
+        // 先清空待处理事件，避免重入或阻断后续同类推送
+        pushManager.clearPendingNavigation()
+        dismissPresentedModalsIfNeeded()
+        route(to: event.destination)
+    }
+
+    /// 点击系统推送时若当前顶层遮挡了弹窗/Sheet，先收起再切到目标页面
+    private func dismissPresentedModalsIfNeeded() {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows where window.isKeyWindow {
+                if window.rootViewController?.presentedViewController != nil {
+                    window.rootViewController?.dismiss(animated: false)
+                }
+            }
         }
     }
 
@@ -100,7 +131,8 @@ struct RoleBasedTabView: View {
                 ClassAdminLeaveHubView(
                     user: user,
                     segment: $classAdminLeaveSegment,
-                    approvalsWeekTrigger: approvalsWeekTrigger
+                    approvalsWeekTrigger: approvalsWeekTrigger,
+                    approvalsPushTrigger: approvalsPushTrigger
                 )
                 .tabItem {
                     Label("审批", systemImage: "checkmark.seal")
@@ -121,7 +153,11 @@ struct RoleBasedTabView: View {
                     }
                     .tag(AppTab.rollCall)
             } else if user.isClassAdminStudent {
-                LeaveApprovalsView(user: user, openCurrentWeekTrigger: approvalsWeekTrigger)
+                LeaveApprovalsView(
+                    user: user,
+                    openCurrentWeekTrigger: approvalsWeekTrigger,
+                    openAllPendingTrigger: approvalsPushTrigger
+                )
                     .tabItem {
                         Label("审批", systemImage: "checkmark.seal")
                     }
@@ -175,7 +211,11 @@ struct RoleBasedTabView: View {
                 .tag(AppTab.rollCall)
 
             if user.hasPermission("leave_requests.approve") || user.isTeacherOrAdmin {
-                LeaveApprovalsView(user: user, openCurrentWeekTrigger: approvalsWeekTrigger)
+                LeaveApprovalsView(
+                    user: user,
+                    openCurrentWeekTrigger: approvalsWeekTrigger,
+                    openAllPendingTrigger: approvalsPushTrigger
+                )
                     .tabItem {
                         Label("审批", systemImage: "checkmark.seal")
                     }
@@ -206,9 +246,9 @@ struct RoleBasedTabView: View {
             parentFocusedStudentId = studentId
             selectedTab = user.isParent ? .parentAttendance : .profile
         case .leaveApprovals:
-            if user.isTeacherOrAdmin || user.isClassAdminStudent {
+            if user.isTeacherOrAdmin || user.isClassAdminStudent || user.hasPermission("leave_requests.approve") {
                 classAdminLeaveSegment = .approvals
-                approvalsWeekTrigger += 1
+                approvalsPushTrigger += 1
                 selectedTab = .approvals
             } else if user.isParent {
                 selectedTab = .home
@@ -237,6 +277,7 @@ struct ClassAdminLeaveHubView: View {
     let user: User
     @Binding var segment: Segment
     let approvalsWeekTrigger: Int
+    var approvalsPushTrigger: Int = 0
 
     enum Segment: String, CaseIterable {
         case approvals = "班级审批"
@@ -260,6 +301,7 @@ struct ClassAdminLeaveHubView: View {
                     LeaveApprovalsView(
                         user: user,
                         openCurrentWeekTrigger: approvalsWeekTrigger,
+                        openAllPendingTrigger: approvalsPushTrigger,
                         embedInNavigationStack: false
                     )
                 } else {

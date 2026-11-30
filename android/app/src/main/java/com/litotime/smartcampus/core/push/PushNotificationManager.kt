@@ -38,6 +38,12 @@ enum class PushDestination {
     PARENT_CHILD_LEAVES
 }
 
+data class PushNavigationEvent(
+    val id: Long,
+    val destination: PushDestination,
+    val studentId: Int? = null
+)
+
 /**
  * Android 原生推送与通知中心终态管理器：
  * - 完整实现 Android 13+ 通知权限检测、NotificationChannel 创建、Deep Link Intent 跳转与后端设备注册/解绑；
@@ -62,11 +68,9 @@ class PushNotificationManager(
     private val _pushGatewayConfigured = MutableStateFlow(false)
     val pushGatewayConfigured: StateFlow<Boolean> = _pushGatewayConfigured.asStateFlow()
 
-    private val _pendingDestination = MutableStateFlow<PushDestination?>(null)
-    val pendingDestination: StateFlow<PushDestination?> = _pendingDestination.asStateFlow()
-
-    private val _pendingStudentId = MutableStateFlow<Int?>(null)
-    val pendingStudentId: StateFlow<Int?> = _pendingStudentId.asStateFlow()
+    private val _pendingNavigation = MutableStateFlow<PushNavigationEvent?>(null)
+    val pendingNavigation: StateFlow<PushNavigationEvent?> = _pendingNavigation.asStateFlow()
+    private var nextEventId = 1L
 
     fun ensureNotificationChannel() {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -96,30 +100,45 @@ class PushNotificationManager(
     }
 
     fun consumePendingDestination() {
-        _pendingDestination.value = null
-        _pendingStudentId.value = null
+        _pendingNavigation.value = null
     }
 
     fun handleDeepLink(route: String?, type: String?, studentId: Int? = null) {
-        _pendingStudentId.value = studentId
-        _pendingDestination.value = when (route ?: type) {
-            "parent_child_leaves", "parent_leave_submitted", "parent_leave_approved", "parent_leave_rejected" ->
-                PushDestination.PARENT_CHILD_LEAVES
-            "parent_child_attendance", "parent_attendance_marked", "parent_evening_study_alert" ->
-                PushDestination.PARENT_CHILD_ATTENDANCE
-            "leave_approvals", "leave_submitted" -> PushDestination.LEAVE_APPROVALS
-            "leave_history", "leave_approved", "leave_rejected" -> PushDestination.LEAVE_HISTORY
-            "student_dashboard", "attendance_alert" -> PushDestination.STUDENT_DASHBOARD
-            else -> PushDestination.NOTIFICATIONS
+        val keys = listOfNotNull(
+            route?.trim()?.takeIf { it.isNotEmpty() },
+            type?.trim()?.takeIf { it.isNotEmpty() }
+        )
+        var resolved: PushDestination? = null
+        for (key in keys) {
+            resolved = when (key) {
+                "parent_child_leaves", "parent_leave_submitted", "parent_leave_approved", "parent_leave_rejected" ->
+                    PushDestination.PARENT_CHILD_LEAVES
+                "parent_child_attendance", "parent_attendance_marked", "parent_evening_study_alert" ->
+                    PushDestination.PARENT_CHILD_ATTENDANCE
+                "leave_approvals", "leave_submitted" -> PushDestination.LEAVE_APPROVALS
+                "leave_history", "leave_approved", "leave_rejected" -> PushDestination.LEAVE_HISTORY
+                "student_dashboard", "attendance_alert" -> PushDestination.STUDENT_DASHBOARD
+                "notifications" -> PushDestination.NOTIFICATIONS
+                else -> null
+            }
+            if (resolved != null) break
         }
+        val dest = resolved ?: PushDestination.NOTIFICATIONS
+        val eventId = nextEventId++
+        _pendingNavigation.value = PushNavigationEvent(id = eventId, destination = dest, studentId = studentId)
     }
 
     fun handleIntent(intent: Intent?) {
         if (intent == null) return
-        val route = intent.getStringExtra(EXTRA_ROUTE)
-        val type = intent.getStringExtra(EXTRA_TYPE)
+        val route = intent.getStringExtra(EXTRA_ROUTE) ?: intent.getStringExtra("route")
+        val type = intent.getStringExtra(EXTRA_TYPE) ?: intent.getStringExtra("type")
         val sidRaw = intent.getIntExtra(EXTRA_STUDENT_ID, -1)
-        val sid = if (sidRaw > 0) sidRaw else null
+        val sidFromStr = intent.getStringExtra("student_id")?.trim()?.toIntOrNull()
+        val sid = when {
+            sidRaw > 0 -> sidRaw
+            sidFromStr != null && sidFromStr > 0 -> sidFromStr
+            else -> null
+        }
         if (!route.isNullOrBlank() || !type.isNullOrBlank()) {
             handleDeepLink(route, type, sid)
         }

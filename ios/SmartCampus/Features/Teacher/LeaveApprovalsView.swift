@@ -38,6 +38,7 @@ private enum ApprovalProcessingAction {
 struct LeaveApprovalsView: View {
     let user: User
     var openCurrentWeekTrigger: Int = 0
+    var openAllPendingTrigger: Int = 0
     var embedInNavigationStack: Bool = true
 
     private let pageSize = 20
@@ -231,200 +232,46 @@ struct LeaveApprovalsView: View {
         }
     }
 
-    private var approvalsBodyContent: some View {
+    private var approvalsCoreView: some View {
         VStack(spacing: 0) {
-                // 1. 审批状态分段条
-                Picker("审批状态", selection: $statusFilter) {
-                    ForEach(filters, id: \.key) { item in
-                        Text(item.label).tag(item.key)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.top, 8)
-                .padding(.bottom, 6)
-                .background(SCTheme.background)
-
-                // 2. 时间筛选胶囊条
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(ApprovalTimeScope.allCases) { scope in
-                            if scope == .week && semesterBounds == nil {
-                                EmptyView()
-                            } else {
-                                let selected = timeScope == scope
-                                Button {
-                                    timeScope = scope
-                                } label: {
-                                    Text(scope.label)
-                                        .font(.caption.weight(selected ? .semibold : .regular))
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .background(selected ? SCTheme.primary : Color(.secondarySystemGroupedBackground))
-                                        .foregroundStyle(selected ? .white : .primary)
-                                        .clipShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    .padding(.horizontal)
-                    .padding(.vertical, 4)
-                }
-                .background(SCTheme.background)
-
-                // 3. 教学周 / 月份二级切换器
-                if timeScope == .week, semesterBounds != nil {
-                    weekNavigatorBar
-                        .padding(.horizontal)
-                        .padding(.top, 4)
-                        .padding(.bottom, 2)
-                        .background(SCTheme.background)
-                } else if timeScope == .month {
-                    monthNavigatorBar
-                        .padding(.horizontal)
-                        .padding(.top, 4)
-                        .padding(.bottom, 2)
-                        .background(SCTheme.background)
-                }
-
-                // 4. 当前筛选范围与总数摘要
-                HStack {
-                    Text(activeDateRange.summary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if isLoading && requests.isEmpty {
-                        Text("加载中...")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("共 \(totalCount) 条")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(SCTheme.primary)
-                    }
-                }
-                .padding(.horizontal)
-                .padding(.vertical, 6)
-                .background(SCTheme.background)
-
-                Group {
-                    if isLoading && requests.isEmpty {
-                        ProgressView("加载请假审批列表...")
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if let errorMessage, requests.isEmpty {
-                        ErrorBannerView(message: errorMessage) {
-                            Task { await loadFirstPage() }
-                        }
-                        .padding()
-                        Spacer()
-                    } else if requests.isEmpty {
-                        ContentUnavailableView(
-                            statusFilter == "pending" ? "暂无待审批请假" : "当前范围暂无记录",
-                            systemImage: "checkmark.seal",
-                            description: Text(statusFilter == "pending"
-                                ? "所有学生请假申请会第一时间推送到这里"
-                                : "可切换教学周、按月或本学期查看更多历史审批")
-                        )
-                    } else {
-                        List {
-                            if let errorMessage {
-                                ErrorBannerView(message: errorMessage) {
-                                    Task { await loadFirstPage() }
-                                }
-                                .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
-                                .listRowBackground(Color.clear)
-                                .listRowSeparator(.hidden)
-                            }
-
-                            ForEach(requests) { req in
-                                let chosenTypeId = selectedLeaveTypeOverrides[req.id] ?? req.leaveType?.id
-                                ApprovalItemRow(
-                                    request: req,
-                                    activeLeaveTypes: activeLeaveTypes,
-                                    selectedLeaveTypeId: chosenTypeId,
-                                    processingAction: processingActions[req.id],
-                                    onSelectLeaveType: { newId in
-                                        selectedLeaveTypeOverrides[req.id] = newId
-                                    },
-                                    onApproveAll: {
-                                        Task { await approve(req, recordIds: nil, leaveTypeId: chosenTypeId) }
-                                    },
-                                    onOpenScopePanel: { scopeApprovalRequest = req },
-                                    onReject: {
-                                        rejectionReason = ""
-                                        rejectingRequest = req
-                                    },
-                                    onImageTap: { previewImagePath = $0 }
-                                )
-                                .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14))
-                                .listRowBackground(Color.clear)
-                                .listRowSeparator(.hidden)
-                                .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                    if req.effectiveStatus == "pending" {
-                                        Button {
-                                            Task { await approve(req, recordIds: nil, leaveTypeId: chosenTypeId) }
-                                        } label: {
-                                            Label("通过", systemImage: "checkmark.circle.fill")
-                                        }
-                                        .tint(.green)
-                                    }
-                                }
-                                .swipeActions(edge: .trailing) {
-                                    if req.effectiveStatus == "pending" {
-                                        Button(role: .destructive) {
-                                            rejectionReason = ""
-                                            rejectingRequest = req
-                                        } label: {
-                                            Label("驳回", systemImage: "xmark.circle.fill")
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 方案 A：滚到底部自动加载下一页 + 清晰总数反馈
-                            loadMoreFooter
-                                .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 18, trailing: 14))
-                                .listRowBackground(Color.clear)
-                                .listRowSeparator(.hidden)
-                                .onAppear {
-                                    if hasMore && !isLoading && !isLoadingMore {
-                                        Task { await loadMore() }
-                                    }
-                                }
-                        }
-                        .listStyle(.plain)
-                        .background(SCTheme.background)
-                    }
-                }
-            }
-            .navigationTitle("请假审批")
-            .searchable(text: $searchText, prompt: "搜索学生姓名、学号或班级")
-            .sensoryFeedback(.success, trigger: hapticSuccess)
-            .safeRefreshable {
-                await loadFirstPage()
-            }
-            .onChange(of: statusFilter) { _, _ in
-                guard hasInitialized else { return }
+            approvalsFilterHeader
+            approvalsListContent
+        }
+        .navigationTitle("请假审批")
+        .searchable(text: $searchText, prompt: "搜索学生姓名、学号或班级")
+        .sensoryFeedback(.success, trigger: hapticSuccess)
+        .safeRefreshable {
+            await loadFirstPage()
+        }
+        .onChange(of: statusFilter) { _, _ in
+            guard hasInitialized else { return }
+            Task { await loadFirstPage() }
+        }
+        .onChange(of: timeScope) { _, _ in
+            guard hasInitialized else { return }
+            Task { await loadFirstPage() }
+        }
+        .onChange(of: selectedWeek) { _, _ in
+            if hasInitialized && timeScope == .week {
                 Task { await loadFirstPage() }
             }
-            .onChange(of: timeScope) { _, _ in
-                guard hasInitialized else { return }
+        }
+        .onChange(of: selectedMonth) { _, _ in
+            if hasInitialized && timeScope == .month {
                 Task { await loadFirstPage() }
             }
-            .onChange(of: selectedWeek) { _, _ in
-                if hasInitialized && timeScope == .week {
-                    Task { await loadFirstPage() }
-                }
-            }
-            .onChange(of: selectedMonth) { _, _ in
-                if hasInitialized && timeScope == .month {
-                    Task { await loadFirstPage() }
-                }
-            }
+        }
+    }
+
+    private var approvalsBodyContent: some View {
+        approvalsCoreView
             .onChange(of: openCurrentWeekTrigger) { _, newValue in
                 guard newValue > 0 else { return }
                 Task { await switchToCurrentWeekPending() }
+            }
+            .onChange(of: openAllPendingTrigger) { _, newValue in
+                guard newValue > 0 else { return }
+                Task { await switchToAllPendingForPush() }
             }
             .onChange(of: searchText) { _, newValue in
                 searchTask?.cancel()
@@ -493,7 +340,12 @@ struct LeaveApprovalsView: View {
                 if semesters.isEmpty || leaveTypes.isEmpty {
                     await loadSemestersAndInitDefaults()
                 }
-                if openCurrentWeekTrigger > 0 {
+                if openAllPendingTrigger > 0 {
+                    statusFilter = "pending"
+                    timeScope = .all
+                    searchText = ""
+                    debouncedSearch = ""
+                } else if openCurrentWeekTrigger > 0 {
                     statusFilter = "pending"
                     if semesterBounds != nil {
                         timeScope = .week
@@ -505,6 +357,177 @@ struct LeaveApprovalsView: View {
                 hasInitialized = true
                 await loadFirstPage()
             }
+    }
+
+    @ViewBuilder
+    private var approvalsFilterHeader: some View {
+        // 1. 审批状态分段条
+        Picker("审批状态", selection: $statusFilter) {
+            ForEach(filters, id: \.key) { item in
+                Text(item.label).tag(item.key)
+            }
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+        .background(SCTheme.background)
+
+        // 2. 时间筛选胶囊条
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(ApprovalTimeScope.allCases) { scope in
+                    if scope == .week && semesterBounds == nil {
+                        EmptyView()
+                    } else {
+                        let selected = timeScope == scope
+                        Button {
+                            timeScope = scope
+                        } label: {
+                            Text(scope.label)
+                                .font(.caption.weight(selected ? .semibold : .regular))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(selected ? SCTheme.primary : Color(.secondarySystemGroupedBackground))
+                                .foregroundStyle(selected ? .white : .primary)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 4)
+        }
+        .background(SCTheme.background)
+
+        // 3. 教学周 / 月份二级切换器
+        if timeScope == .week, semesterBounds != nil {
+            weekNavigatorBar
+                .padding(.horizontal)
+                .padding(.top, 4)
+                .padding(.bottom, 2)
+                .background(SCTheme.background)
+        } else if timeScope == .month {
+            monthNavigatorBar
+                .padding(.horizontal)
+                .padding(.top, 4)
+                .padding(.bottom, 2)
+                .background(SCTheme.background)
+        }
+
+        // 4. 当前筛选范围与总数摘要
+        HStack {
+            Text(activeDateRange.summary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            if isLoading && requests.isEmpty {
+                Text("加载中...")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("共 \(totalCount) 条")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(SCTheme.primary)
+            }
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 6)
+        .background(SCTheme.background)
+    }
+
+    @ViewBuilder
+    private var approvalsListContent: some View {
+        Group {
+            if isLoading && requests.isEmpty {
+                ProgressView("加载请假审批列表...")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let errorMessage, requests.isEmpty {
+                ErrorBannerView(message: errorMessage) {
+                    Task { await loadFirstPage() }
+                }
+                .padding()
+                Spacer()
+            } else if requests.isEmpty {
+                ContentUnavailableView(
+                    statusFilter == "pending" ? "暂无待审批请假" : "当前范围暂无记录",
+                    systemImage: "checkmark.seal",
+                    description: Text(statusFilter == "pending"
+                        ? "所有学生请假申请会第一时间推送到这里"
+                        : "可切换教学周、按月或本学期查看更多历史审批")
+                )
+            } else {
+                List {
+                    if let errorMessage {
+                        ErrorBannerView(message: errorMessage) {
+                            Task { await loadFirstPage() }
+                        }
+                        .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    }
+
+                    ForEach(requests) { req in
+                        let chosenTypeId = selectedLeaveTypeOverrides[req.id] ?? req.leaveType?.id
+                        ApprovalItemRow(
+                            request: req,
+                            activeLeaveTypes: activeLeaveTypes,
+                            selectedLeaveTypeId: chosenTypeId,
+                            processingAction: processingActions[req.id],
+                            onSelectLeaveType: { newId in
+                                selectedLeaveTypeOverrides[req.id] = newId
+                            },
+                            onApproveAll: {
+                                Task { await approve(req, recordIds: nil, leaveTypeId: chosenTypeId) }
+                            },
+                            onOpenScopePanel: { scopeApprovalRequest = req },
+                            onReject: {
+                                rejectionReason = ""
+                                rejectingRequest = req
+                            },
+                            onImageTap: { previewImagePath = $0 }
+                        )
+                        .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                            if req.effectiveStatus == "pending" {
+                                Button {
+                                    Task { await approve(req, recordIds: nil, leaveTypeId: chosenTypeId) }
+                                } label: {
+                                    Label("通过", systemImage: "checkmark.circle.fill")
+                                }
+                                .tint(.green)
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            if req.effectiveStatus == "pending" {
+                                Button(role: .destructive) {
+                                    rejectionReason = ""
+                                    rejectingRequest = req
+                                } label: {
+                                    Label("驳回", systemImage: "xmark.circle.fill")
+                                }
+                            }
+                        }
+                    }
+
+                    // 方案 A：滚到底部自动加载下一页 + 清晰总数反馈
+                    loadMoreFooter
+                        .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 18, trailing: 14))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                        .onAppear {
+                            if hasMore && !isLoading && !isLoadingMore {
+                                Task { await loadMore() }
+                            }
+                        }
+                }
+                .listStyle(.plain)
+                .background(SCTheme.background)
+            }
+        }
     }
 
     private var weekNavigatorBar: some View {
@@ -656,16 +679,26 @@ struct LeaveApprovalsView: View {
             await loadSemestersAndInitDefaults()
         }
         let targetWeek = currentTeachingWeek()
-        let needExplicitLoad = (statusFilter == "pending" && timeScope == .week && selectedWeek == targetWeek)
         statusFilter = "pending"
         if semesterBounds != nil {
             timeScope = .week
             selectedWeek = targetWeek
         }
         hasInitialized = true
-        if needExplicitLoad {
-            await loadFirstPage()
+        await loadFirstPage()
+    }
+
+    /// 点击系统请假通知进入审批页：切换至「待审批 + 全部时间（不限本周，避免遗漏下周/跨周请假）」并立即刷新最新申请
+    private func switchToAllPendingForPush() async {
+        if semesters.isEmpty || leaveTypes.isEmpty {
+            await loadSemestersAndInitDefaults()
         }
+        statusFilter = "pending"
+        timeScope = .all
+        searchText = ""
+        debouncedSearch = ""
+        hasInitialized = true
+        await loadFirstPage()
     }
 
     private func loadSemestersAndInitDefaults() async {

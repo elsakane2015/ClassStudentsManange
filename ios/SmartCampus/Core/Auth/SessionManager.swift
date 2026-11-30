@@ -111,6 +111,6 @@ final class SessionManager {
         KeychainHelper.shared.clearToken()
         currentUser = nil
         PushNotificationManager.shared.unreadCount = 0
-        PushNotificationManager.shared.pendingDestination = nil
+        PushNotificationManager.shared.clearPendingNavigation()
     }
 }

@@ -7,6 +7,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         _ = PushNotificationManager.shared
+        // 冷启动兜底：若系统通过 launchOptions 携带了远程通知载荷，提前写入待跳转路由
+        if let remoteUserInfo = launchOptions?[.remoteNotification] as? [AnyHashable: Any] {
+            Task { @MainActor in
+                PushNotificationManager.shared.handleRemoteNotificationUserInfo(remoteUserInfo)
+            }
+        }
         return true
     }
 

@@ -102,8 +102,7 @@ private sealed interface SubRoute {
 fun RoleBasedHomeScreen(user: User) {
     val container = SmartCampusApp.container
     val unreadCount by container.pushManager.unreadCount.collectAsStateWithLifecycle()
-    val pendingDest by container.pushManager.pendingDestination.collectAsStateWithLifecycle()
-    val pendingStudentId by container.pushManager.pendingStudentId.collectAsStateWithLifecycle()
+    val pendingNav by container.pushManager.pendingNavigation.collectAsStateWithLifecycle()
 
     val tabs = remember(user) {
         when {
@@ -147,9 +146,10 @@ fun RoleBasedHomeScreen(user: User) {
         subRoute = null
     }
 
-    LaunchedEffect(pendingDest) {
-        val dest = pendingDest ?: return@LaunchedEffect
-        val sid = pendingStudentId
+    LaunchedEffect(pendingNav?.id) {
+        val event = pendingNav ?: return@LaunchedEffect
+        val dest = event.destination
+        val sid = event.studentId
         subRoute = null
         when (dest) {
             PushDestination.PARENT_FEED -> {
