@@ -94,9 +94,10 @@ struct LeaveType: Decodable, Identifiable, Hashable {
         return "leave"
     }
 
-    /// 考勤类型徽标色值（未配置时按类型语义给醒目默认色）
+    /// 考勤类型徽标色值（未配置或配置为中性灰时按类型语义给醒目默认色）
     var resolvedColorKey: String {
-        if let c = color?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+        let neutral: Set<String> = ["", "gray", "grey", "slate", "zinc", "neutral", "default"]
+        if let c = color?.trimmingCharacters(in: .whitespacesAndNewlines), !neutral.contains(c.lowercased()) {
             return c
         }
         if slug == "absent" || name.contains("旷课") || name.contains("缺勤") { return "red" }
@@ -142,6 +143,18 @@ struct ClassPeriod: Decodable, Identifiable, Hashable {
         case audienceScope = "audience_scope"
         case countsInDayStats = "counts_in_day_stats"
         case isActive = "is_active"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decode(FlexibleInt.self, forKey: .id))?.value ?? 0
+        self.name = (try? c.decode(String.self, forKey: .name)) ?? ""
+        self.type = try? c.decodeIfPresent(String.self, forKey: .type)
+        self.order = (try? c.decodeIfPresent(FlexibleInt.self, forKey: .order))?.value
+        self.audienceScope = try? c.decodeIfPresent(String.self, forKey: .audienceScope)
+        self.scene = try? c.decodeIfPresent(String.self, forKey: .scene)
+        self.countsInDayStats = try? c.decodeIfPresent(FlexibleBool.self, forKey: .countsInDayStats)
+        self.isActive = try? c.decodeIfPresent(FlexibleBool.self, forKey: .isActive)
     }
 
     var isEveningStudy: Bool { scene == "evening_study" }
@@ -910,12 +923,26 @@ struct PresentDetailRecordItem: Decodable, Identifiable, Hashable {
         self.countsAsAbsence = countsAsAbsence
     }
 
+    var normalizedTypeName: String {
+        if let t = typeName?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            return t
+        }
+        var raw = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.hasPrefix("待审·") { raw = String(raw.dropFirst(3)) }
+        if let idx = raw.firstIndex(where: { $0 == "（" || $0 == "(" }) {
+            let prefix = String(raw[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty { return prefix }
+        }
+        return raw.isEmpty ? "考勤记录" : raw
+    }
+
     var resolvedColorKey: String {
-        if let c = color?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+        let neutral: Set<String> = ["", "gray", "grey", "slate", "zinc", "neutral", "default"]
+        if let c = color?.trimmingCharacters(in: .whitespacesAndNewlines), !neutral.contains(c.lowercased()) {
             return c
         }
         if approvalStatus == "pending" { return "orange" }
-        let name = typeName ?? label
+        let name = normalizedTypeName
         if status == "absent" || name.contains("旷课") || name.contains("缺勤") { return "red" }
         if status == "late" || name.contains("迟到") { return "orange" }
         if status == "early_leave" || name.contains("早退") { return "orange" }
@@ -1085,20 +1112,80 @@ enum PresentDetailLocalBuilder {
             }()
 
             let periodText: String = {
-                if !group.periodIds.isEmpty {
-                    let orderedNames = usablePeriods.filter { group.periodIds.contains($0.id) }.map(\.name)
-                    let merged = PeriodFormatter.mergePeriodNames(
-                        orderedNames.isEmpty ? group.periodIds.map { "第\($0)节" } : orderedNames,
-                        separator: "、"
-                    )
-                    if !merged.isEmpty {
-                        return group.periodIds.count > 1 ? "\(merged)（\(group.periodIds.count)节）" : merged
+                // 按 4 级优先级忠实还原真实课节名：usablePeriods -> 记录自带 periodNameSnapshot / details.periodNames -> 后端 displayLabel -> 兜底 option / periodIds
+                var snapshotById: [Int: String] = [:]
+                var snapshotNames: [String] = []
+                var detailNames: [String] = []
+                for r in group.records {
+                    if let snap = r.periodNameSnapshot?.trimmingCharacters(in: .whitespacesAndNewlines), !snap.isEmpty {
+                        if let pid = r.periodId { snapshotById[pid] = snap }
+                        if !snapshotNames.contains(snap) { snapshotNames.append(snap) }
+                    }
+                    if let pNames = r.details?.value?.periodNames {
+                        for n in pNames {
+                            let clean = n.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !clean.isEmpty && !detailNames.contains(clean) { detailNames.append(clean) }
+                        }
                     }
                 }
-                let raw = group.periodDetailText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !raw.isEmpty {
-                    let compacted = PeriodFormatter.compactCalendarOption(raw).option
-                    return compacted.isEmpty ? raw : compacted
+
+                // 1. 从 classPeriods 按自然顺序精确映射
+                if !group.periodIds.isEmpty {
+                    let idSet = Set(group.periodIds)
+                    let matchedFromConfig = usablePeriods.filter { idSet.contains($0.id) }.map(\.name).filter { !$0.isEmpty }
+                    if !matchedFromConfig.isEmpty {
+                        let merged = PeriodFormatter.mergePeriodNames(matchedFromConfig, separator: "/")
+                        if !merged.isEmpty { return merged }
+                    }
+                }
+
+                // 2. 从记录快照或 details.period_names 还原真实课节名
+                if !group.periodIds.isEmpty {
+                    let fromSnap = group.periodIds.compactMap { snapshotById[$0] }
+                    if !fromSnap.isEmpty {
+                        let merged = PeriodFormatter.mergePeriodNames(fromSnap, separator: "/")
+                        if !merged.isEmpty { return merged }
+                    }
+                }
+                if !detailNames.isEmpty {
+                    let merged = PeriodFormatter.mergePeriodNames(detailNames, separator: "/")
+                    if !merged.isEmpty { return merged }
+                }
+                if !snapshotNames.isEmpty {
+                    let merged = PeriodFormatter.mergePeriodNames(snapshotNames, separator: "/")
+                    if !merged.isEmpty { return merged }
+                }
+
+                // 3. 从后端 overview 已生成的 displayLabel / periodNamesDisplay / optionLabel 忠实提取并转为 "/" 格式
+                let labelCandidates: [String?] = [
+                    primary.displayLabel,
+                    primary.periodNamesDisplay,
+                    primary.detailLabel,
+                    primary.details?.value?.displayLabel,
+                    primary.details?.value?.optionLabel,
+                    primary.details?.value?.timeSlotName,
+                    primary.details?.value?.rollCallType,
+                    group.periodDetailText
+                ]
+                for candidate in labelCandidates {
+                    let cleaned = Self.normalizePeriodSlashText(candidate, typeName: typeName)
+                    if !cleaned.isEmpty { return cleaned }
+                }
+
+                // 4. 兜底 option 或 periodIds
+                if let opt = primary.details?.value?.option {
+                    switch opt {
+                    case "full_day", "all_day": return "全天"
+                    case "morning_half", "am": return "上午"
+                    case "afternoon_half", "pm": return "下午"
+                    case "morning_exercise": return "早操"
+                    case "evening_exercise": return "晚操"
+                    default: break
+                    }
+                }
+                if !group.periodIds.isEmpty {
+                    let merged = PeriodFormatter.mergePeriodNames(group.periodIds.map { "第\($0)节" }, separator: "/")
+                    if !merged.isEmpty { return merged }
                 }
                 return "全天"
             }()
@@ -1108,7 +1195,15 @@ enum PresentDetailLocalBuilder {
 
             let colorKey: String = {
                 if let c = matchedType?.resolvedColorKey, !c.isEmpty { return c }
-                return primary.badgeColorKey
+                let neutral: Set<String> = ["", "gray", "grey", "slate", "zinc", "neutral", "default"]
+                if !neutral.contains(primary.badgeColorKey.lowercased()) {
+                    return primary.badgeColorKey
+                }
+                if primary.status == "absent" || typeName.contains("旷课") || typeName.contains("缺勤") { return "red" }
+                if primary.status == "late" || typeName.contains("迟到") || primary.status == "early_leave" || typeName.contains("早退") { return "orange" }
+                if typeName.contains("病假") { return "purple" }
+                if typeName.contains("生理") { return "pink" }
+                return "blue"
             }()
 
             let countsAsAbsence = ["absent", "leave", "excused"].contains(primary.status)
@@ -1132,6 +1227,44 @@ enum PresentDetailLocalBuilder {
                 countsAsAbsence: FlexibleBool(countsAsAbsence)
             )
         }
+    }
+
+    /// 规整后端/快照课节文案：剥离重复假类前缀与冗余 "(9节)"/"（9节）" 后缀，并将顿号统一为 "/"（如「早读/早操/第1-6节/晚操」）
+    static func normalizePeriodSlashText(_ raw: String?, typeName: String) -> String {
+        var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !text.isEmpty else { return "" }
+
+        // 去掉如 "病假(早读/早操)" 外层重复的类型前缀
+        for (open, close) in [("(", ")"), ("（", "）")] {
+            let prefix = "\(typeName)\(open)"
+            if text.hasPrefix(prefix) && text.hasSuffix(close) {
+                text = String(text.dropFirst(prefix.count).dropLast(close.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        // 去掉尾部 " · 备注"
+        if let dotRange = text.range(of: " · ") {
+            let left = String(text[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !left.isEmpty { text = left }
+        }
+        // 去掉冗余的 "(9节)" 或 "（9节）"
+        if let regex = try? NSRegularExpression(pattern: "\\s*[\\(（]\\d+节[\\)）]$") {
+            let range = NSRange(text.startIndex..., in: text)
+            text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // 压缩并统一用 "/" 分隔
+        let compacted = PeriodFormatter.compactCalendarOption(text).option
+        if !compacted.isEmpty {
+            var cleaned = compacted
+            if let regex = try? NSRegularExpression(pattern: "\\s*[\\(（]\\d+节[\\)）]$") {
+                let range = NSRange(cleaned.startIndex..., in: cleaned)
+                cleaned = regex.stringByReplacingMatches(in: cleaned, range: range, withTemplate: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return cleaned.replacingOccurrences(of: "、", with: "/")
+        }
+        return text.replacingOccurrences(of: "、", with: "/")
     }
 
     static func evaluateIsAbsentToday(

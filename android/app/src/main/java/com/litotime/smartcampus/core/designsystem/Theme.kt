@@ -80,16 +80,25 @@ fun SmartCampusTheme(
     )
 }
 
-fun statusColor(key: String?): Color = when (key?.lowercase()) {
-    "green", "emerald", "present", "approved", "completed" -> Color(0xFF16A34A)
-    "blue", "sky", "excused", "leave" -> Color(0xFF2563EB)
-    "indigo" -> Color(0xFF4F46E5)
-    "purple" -> Color(0xFF9333EA)
-    "cyan", "teal" -> Color(0xFF0891B2)
-    "red", "rose", "absent", "rejected", "cancelled" -> Color(0xFFDC2626)
-    "yellow", "amber", "orange", "late", "early_leave", "pending", "in_progress" -> Color(0xFFEA580C)
-    "pink" -> Color(0xFFDB2777)
-    else -> Color(0xFF64748B)
+fun statusColor(key: String?): Color {
+    val cleaned = key?.trim()?.lowercase().orEmpty()
+    return when (cleaned) {
+        "green", "emerald", "lime", "present", "approved", "completed" -> Color(0xFF16A34A)
+        "blue", "sky", "excused", "leave" -> Color(0xFF2563EB)
+        "indigo" -> Color(0xFF4F46E5)
+        "purple", "violet", "fuchsia" -> Color(0xFF9333EA)
+        "cyan", "teal" -> Color(0xFF0891B2)
+        "red", "rose", "absent", "rejected", "cancelled" -> Color(0xFFDC2626)
+        "yellow", "amber", "orange", "late", "early_leave", "pending", "in_progress" -> Color(0xFFEA580C)
+        "pink" -> Color(0xFFDB2777)
+        else -> {
+            if (cleaned.startsWith("#") && cleaned.length == 7) {
+                runCatching { Color(android.graphics.Color.parseColor(cleaned)) }.getOrDefault(Color(0xFF64748B))
+            } else {
+                Color(0xFF64748B)
+            }
+        }
+    }
 }
 
 @Composable

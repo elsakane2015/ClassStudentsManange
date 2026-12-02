@@ -2782,13 +2782,16 @@ struct TeacherStatDetailSheet: View {
 
     @AppStorage("smartcampus.stat_detail_columns") private var detailColumns: Int = 1
     @State private var presentFilter: PresentDetailFilter = .all
+    @State private var selectedHasRecordTypes: Set<String> = []
+    @State private var loadedClassPeriods: [ClassPeriod] = []
     @State private var presentList: [PresentDetailStudent] = []
     @State private var nonPresentList: [NonPresentDetailStudent] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
 
     private var regularPeriods: [ClassPeriod] {
-        classPeriods.filter { ($0.scene ?? "regular") != "evening_study" }
+        let source = classPeriods.isEmpty ? loadedClassPeriods : classPeriods
+        return source.filter { ($0.scene ?? "regular") != "evening_study" }
     }
 
     private func isStudentPresent(_ s: PresentDetailStudent) -> Bool {
@@ -2819,8 +2822,48 @@ struct TeacherStatDetailSheet: View {
         presentList.filter { !isStudentPresent($0) }.count
     }
 
+    private var hasRecordsBaseList: [PresentDetailStudent] {
+        presentList.filter { isStudentHasNonAbsentRecords($0) }
+    }
+
     private var hasRecordsCount: Int {
-        presentList.filter { isStudentHasNonAbsentRecords($0) }.count
+        hasRecordsBaseList.count
+    }
+
+    private struct HasRecordTypeOption: Identifiable {
+        var id: String { name }
+        let name: String
+        let studentCount: Int
+        let colorKey: String
+    }
+
+    /// 「有记录」下的二级多选请假/考勤类型列表（按实际出现的类型统计去重学生数，遵循学校请假类型排序）
+    private var hasRecordTypeOptions: [HasRecordTypeOption] {
+        var studentIdsByType: [String: Set<Int>] = [:]
+        var fallbackColorByType: [String: String] = [:]
+        for s in hasRecordsBaseList {
+            for item in displayRecordItems(for: s) {
+                let name = item.normalizedTypeName
+                studentIdsByType[name, default: []].insert(s.id)
+                if fallbackColorByType[name] == nil {
+                    fallbackColorByType[name] = item.resolvedColorKey
+                }
+            }
+        }
+        var options: [HasRecordTypeOption] = []
+        var seen = Set<String>()
+        for lt in leaveTypes where lt.isActiveFlag {
+            let clean = lt.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, let ids = studentIdsByType[clean], !ids.isEmpty, seen.insert(clean).inserted else {
+                continue
+            }
+            options.append(HasRecordTypeOption(name: clean, studentCount: ids.count, colorKey: lt.resolvedColorKey))
+        }
+        for (name, ids) in studentIdsByType.sorted(by: { $0.value.count > $1.value.count || ($0.value.count == $1.value.count && $0.key < $1.key) }) {
+            guard !ids.isEmpty, seen.insert(name).inserted else { continue }
+            options.append(HasRecordTypeOption(name: name, studentCount: ids.count, colorKey: fallbackColorByType[name] ?? "blue"))
+        }
+        return options
     }
 
     private var filteredPresentList: [PresentDetailStudent] {
@@ -2832,7 +2875,11 @@ struct TeacherStatDetailSheet: View {
         case .absent:
             return presentList.filter { !isStudentPresent($0) }
         case .hasRecords:
-            return presentList.filter { isStudentHasNonAbsentRecords($0) }
+            guard !selectedHasRecordTypes.isEmpty else { return hasRecordsBaseList }
+            return hasRecordsBaseList.filter { s in
+                let types = Set(displayRecordItems(for: s).map(\.normalizedTypeName))
+                return !types.isDisjoint(with: selectedHasRecordTypes)
+            }
         }
     }
 
@@ -3019,9 +3066,14 @@ struct TeacherStatDetailSheet: View {
     }
 
     /// 优先直出后端出勤明细；若老后端未返回 record_items（或班级考勤员访问老后端遇到 403），
-    /// 在「今日」范围内自动基于 overview 本地聚合，确保新旧后端都能完整显示「病假（全天）」等详细内容。
+    /// 在「今日」范围内自动基于 overview 本地聚合，并确保拉齐节次配置以忠实还原「早读/早操/第1-6节」等真实课节名。
     private func loadPresentDetailsWithFallback() async {
         let todayKey = SCDateFormatter.todayString()
+        if classPeriods.isEmpty && loadedClassPeriods.isEmpty {
+            loadedClassPeriods = (try? await AttendanceRepository.fetchClassPeriods()) ?? []
+        }
+        let activePeriods = regularPeriods
+
         do {
             let res = try await AttendanceRepository.fetchPresentDetails(scope: scope, semesterId: semesterId)
             var students = res.students
@@ -3045,7 +3097,7 @@ struct TeacherStatDetailSheet: View {
                             students,
                             withOverview: ov,
                             dateKey: todayKey,
-                            classPeriods: regularPeriods,
+                            classPeriods: activePeriods,
                             timeSlots: timeSlots,
                             leaveTypes: leaveTypes
                         )
@@ -3066,7 +3118,7 @@ struct TeacherStatDetailSheet: View {
                     presentList = PresentDetailLocalBuilder.buildTodayStudentsFromOverview(
                         ov,
                         dateKey: todayKey,
-                        classPeriods: regularPeriods,
+                        classPeriods: activePeriods,
                         timeSlots: timeSlots,
                         leaveTypes: leaveTypes
                     )
@@ -3078,9 +3130,30 @@ struct TeacherStatDetailSheet: View {
         }
     }
 
-    /// 出勤明细顶部控制栏：全部 / 出勤 / 缺勤 / 有记录 筛选 + 1列/2列切换
+    /// 出勤明细顶部控制栏：上方人数摘要 + 1列/2列切换；下方主筛选（全部/出勤/缺勤/有记录）完整展示不截断；「有记录」下展开多选请假类型筛选
     private var presentHeaderBar: some View {
-        HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                if presentFilter == .hasRecords && !selectedHasRecordTypes.isEmpty {
+                    Text("已选 \(selectedHasRecordTypes.count) 类 · 命中 \(filteredPresentList.count)/\(hasRecordsCount) 人")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(SCTheme.primary)
+                    Button("重置") {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            selectedHasRecordTypes.removeAll()
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                } else {
+                    Text("共 \(filteredPresentList.count) 人 · 点击卡片看历史记录")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                columnsToggleControl
+            }
+
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(PresentDetailFilter.allCases) { f in
@@ -3110,7 +3183,77 @@ struct TeacherStatDetailSheet: View {
                     }
                 }
             }
-            columnsToggleControl
+
+            // 「有记录」二级多选筛选（按请假/考勤类型）
+            if presentFilter == .hasRecords && !hasRecordTypeOptions.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "line.3.horizontal.decrease.circle")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text("按请假/考勤类型多选筛选")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            let allActive = selectedHasRecordTypes.isEmpty
+                            Button {
+                                withAnimation(.snappy(duration: 0.18)) {
+                                    selectedHasRecordTypes.removeAll()
+                                }
+                            } label: {
+                                Text("全部类型")
+                                    .font(.caption2.weight(allActive ? .semibold : .regular))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(allActive ? SCTheme.primary : Color(.tertiarySystemFill))
+                                    .foregroundStyle(allActive ? .white : .primary)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            ForEach(hasRecordTypeOptions) { opt in
+                                let tint = SCTheme.color(for: opt.colorKey)
+                                let checked = selectedHasRecordTypes.contains(opt.name)
+                                Button {
+                                    withAnimation(.snappy(duration: 0.18)) {
+                                        if checked {
+                                            selectedHasRecordTypes.remove(opt.name)
+                                        } else {
+                                            selectedHasRecordTypes.insert(opt.name)
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if checked {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 9, weight: .bold))
+                                        } else {
+                                            Circle()
+                                                .fill(tint)
+                                                .frame(width: 6, height: 6)
+                                        }
+                                        Text("\(opt.name) \(opt.studentCount)")
+                                            .font(.caption2.weight(checked ? .semibold : .medium))
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(checked ? tint : tint.opacity(0.11))
+                                    .foregroundStyle(checked ? .white : tint)
+                                    .overlay(
+                                        Capsule()
+                                            .stroke(tint.opacity(checked ? 0 : 0.25), lineWidth: 0.75)
+                                    )
+                                    .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
         }
     }
 

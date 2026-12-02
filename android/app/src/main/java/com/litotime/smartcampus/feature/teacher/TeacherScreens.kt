@@ -2530,20 +2530,64 @@ internal fun TeacherStatDetailModal(
     var presentList by remember { mutableStateOf<List<PresentDetailStudent>>(emptyList()) }
     var otherList by remember { mutableStateOf<List<NonPresentDetailStudent>>(emptyList()) }
     var presentFilter by remember { mutableStateOf("all") } // "all" | "present" | "absent" | "has_records"
+    var selectedHasRecordTypes by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var loadedClassPeriods by remember { mutableStateOf<List<ClassPeriod>>(emptyList()) }
     var selectedDrillStudent by remember { mutableStateOf<StudentRecordDrillTarget?>(null) }
     var loading by remember { mutableStateOf(true) }
 
     val statusKey = target.status
-    val regularPeriods = remember(classPeriods) { classPeriods.filter { it.scene != "evening_study" } }
+    val regularPeriods = remember(classPeriods, loadedClassPeriods) {
+        val src = if (classPeriods.isNotEmpty()) classPeriods else loadedClassPeriods
+        src.filter { it.scene != "evening_study" }
+    }
 
     val presentCount = remember(presentList) { presentList.count { it.isPresent } }
     val absentCount = remember(presentList) { presentList.count { !it.isPresent } }
-    val hasRecordsCount = remember(presentList) { presentList.count { it.hasNonAbsentRecordsEffective } }
-    val filteredPresentList = remember(presentList, presentFilter) {
+    val hasRecordsBaseList = remember(presentList) { presentList.filter { it.hasNonAbsentRecordsEffective } }
+    val hasRecordsCount = hasRecordsBaseList.size
+
+    // 「有记录」下的二级多选请假/考勤类型列表（统计去重学生数，按学校请假类型排序）
+    val hasRecordTypeOptions = remember(hasRecordsBaseList, leaveTypes) {
+        val studentIdsByType = mutableMapOf<String, MutableSet<Int>>()
+        val fallbackColorByType = mutableMapOf<String, String>()
+        hasRecordsBaseList.forEach { s ->
+            s.displayItems.forEach { item ->
+                val name = item.normalizedTypeName
+                studentIdsByType.getOrPut(name) { mutableSetOf() }.add(s.id)
+                if (name !in fallbackColorByType) {
+                    fallbackColorByType[name] = item.resolvedColorKey
+                }
+            }
+        }
+        val list = mutableListOf<Triple<String, Int, String>>()
+        val seen = mutableSetOf<String>()
+        leaveTypes.filter { it.isActive }.forEach { lt ->
+            val n = lt.name.trim()
+            val ids = studentIdsByType[n]
+            if (n.isNotEmpty() && !ids.isNullOrEmpty() && seen.add(n)) {
+                list.add(Triple(n, ids.size, lt.resolvedColorKey))
+            }
+        }
+        studentIdsByType.entries
+            .sortedWith(compareByDescending<Map.Entry<String, MutableSet<Int>>> { it.value.size }.thenBy { it.key })
+            .forEach { (name, ids) ->
+                if (ids.isNotEmpty() && seen.add(name)) {
+                    list.add(Triple(name, ids.size, fallbackColorByType[name] ?: "blue"))
+                }
+            }
+        list
+    }
+
+    val filteredPresentList = remember(presentList, presentFilter, hasRecordsBaseList, selectedHasRecordTypes) {
         when (presentFilter) {
             "present" -> presentList.filter { it.isPresent }
             "absent" -> presentList.filter { !it.isPresent }
-            "has_records" -> presentList.filter { it.hasNonAbsentRecordsEffective }
+            "has_records" -> {
+                if (selectedHasRecordTypes.isEmpty()) hasRecordsBaseList
+                else hasRecordsBaseList.filter { s ->
+                    s.displayItems.any { it.normalizedTypeName in selectedHasRecordTypes }
+                }
+            }
             else -> presentList
         }
     }
@@ -2559,6 +2603,12 @@ internal fun TeacherStatDetailModal(
 
     LaunchedEffect(target, scopeKey, semesterId) {
         loading = true
+        if (classPeriods.isEmpty() && loadedClassPeriods.isEmpty()) {
+            loadedClassPeriods = runCatching { repo.fetchClassPeriods() }.getOrDefault(emptyList())
+        }
+        val activePeriods = (if (classPeriods.isNotEmpty()) classPeriods else loadedClassPeriods)
+            .filter { it.scene != "evening_study" }
+
         if (statusKey == "present") {
             val todayKey = LocalDate.now().format(SCDateFormatter.yyyyMMdd)
             val fetched = runCatching { repo.fetchPresentDetails(scopeKey, semesterId) }.getOrNull()
@@ -2577,7 +2627,7 @@ internal fun TeacherStatDetailModal(
                                 students = resolved,
                                 overview = ov,
                                 dateKey = todayKey,
-                                classPeriods = regularPeriods,
+                                classPeriods = activePeriods,
                                 timeSlots = timeSlots,
                                 leaveTypes = leaveTypes
                             )
@@ -2592,7 +2642,7 @@ internal fun TeacherStatDetailModal(
                     PresentDetailLocalBuilder.buildTodayStudentsFromOverview(
                         overview = ov,
                         dateKey = todayKey,
-                        classPeriods = regularPeriods,
+                        classPeriods = activePeriods,
                         timeSlots = timeSlots,
                         leaveTypes = leaveTypes
                     )
@@ -2644,41 +2694,39 @@ internal fun TeacherStatDetailModal(
             } else if (statusKey != "present" && otherList.isEmpty()) {
                 Text("暂无考勤记录", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 20.dp))
             } else {
-                // 顶部控制栏：出勤明细显示 全部/出勤/缺勤/有记录 + 1列/2列；各类考勤显示总人数 + 1列/2列
+                // 顶部控制栏：上方人数摘要 + 1列/2列切换；下方主筛选完整一行防截断；「有记录」下展开多选请假类型筛选
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (statusKey == "present") {
-                        Row(
-                            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            listOf(
-                                Triple("all", "全部", presentList.size),
-                                Triple("present", "出勤", presentCount),
-                                Triple("absent", "缺勤", absentCount),
-                                Triple("has_records", "有记录", hasRecordsCount)
-                            ).forEach { (key, label, cnt) ->
-                                val selected = presentFilter == key
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                                    modifier = Modifier.clip(RoundedCornerShape(999.dp)).clickable {
-                                        presentFilter = key
-                                    }
-                                ) {
-                                    Text(
-                                        "$label $cnt",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                    )
-                                }
+                        if (presentFilter == "has_records" && selectedHasRecordTypes.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    "已选 ${selectedHasRecordTypes.size} 类 · 命中 ${filteredPresentList.size}/${hasRecordsCount} 人",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    "重置",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.clickable { selectedHasRecordTypes = emptySet() }
+                                )
                             }
+                        } else {
+                            Text(
+                                "共 ${filteredPresentList.size} 人 · 点击卡片看历史记录",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
                         }
                     } else {
                         Text(
@@ -2710,6 +2758,121 @@ internal fun TeacherStatDetailModal(
                                         color = if (active) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
                                     )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (statusKey == "present") {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        listOf(
+                            Triple("all", "全部", presentList.size),
+                            Triple("present", "出勤", presentCount),
+                            Triple("absent", "缺勤", absentCount),
+                            Triple("has_records", "有记录", hasRecordsCount)
+                        ).forEach { (key, label, cnt) ->
+                            val selected = presentFilter == key
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier.clip(RoundedCornerShape(999.dp)).clickable {
+                                    presentFilter = key
+                                }
+                            ) {
+                                Text(
+                                    "$label $cnt",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    if (presentFilter == "has_records" && hasRecordTypeOptions.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Tune,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                "按请假/考勤类型多选筛选",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.height(5.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val allActive = selectedHasRecordTypes.isEmpty()
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (allActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier.clip(RoundedCornerShape(999.dp)).clickable {
+                                    selectedHasRecordTypes = emptySet()
+                                }
+                            ) {
+                                Text(
+                                    "全部类型",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (allActive) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (allActive) Color.White else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                                )
+                            }
+                            hasRecordTypeOptions.forEach { (name, count, colorKey) ->
+                                val tint = statusColor(colorKey)
+                                val checked = name in selectedHasRecordTypes
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (checked) tint else tint.copy(alpha = 0.11f),
+                                    border = if (checked) null else BorderStroke(0.75.dp, tint.copy(alpha = 0.25f)),
+                                    modifier = Modifier.clip(RoundedCornerShape(999.dp)).clickable {
+                                        selectedHasRecordTypes = if (checked) {
+                                            selectedHasRecordTypes - name
+                                        } else {
+                                            selectedHasRecordTypes + name
+                                        }
+                                    }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        if (checked) {
+                                            Icon(
+                                                Icons.Rounded.Check,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(11.dp)
+                                            )
+                                        } else {
+                                            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(tint))
+                                        }
+                                        Text(
+                                            "$name $count",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = if (checked) Color.White else tint
+                                        )
+                                    }
                                 }
                             }
                         }

@@ -1481,7 +1481,7 @@ class AttendanceController extends Controller
     /**
      * 将节次名称数组按校园自然顺序合并连续区间：早读/早操 -> 第1-6节 -> 晚操/晚自习
      */
-    public static function formatAttendancePeriodNames(array $periodNames): string
+    public static function formatAttendancePeriodNames(array $periodNames, string $separator = '、'): string
     {
         $morning = [];
         $numbered = [];
@@ -1524,7 +1524,7 @@ class AttendanceController extends Controller
             $parts[] = '第' . implode(',', $ranges) . '节';
         }
 
-        return implode('、', array_merge($parts, $otherSpecial));
+        return implode($separator, array_merge($parts, $otherSpecial));
     }
 
     /**
@@ -2200,46 +2200,82 @@ class AttendanceController extends Controller
                 };
             }
 
-            $color = trim((string) ($leaveType?->color ?? ''));
-            if ($color === '') {
+            $rawColor = strtolower(trim((string) ($leaveType?->color ?? '')));
+            $neutralColors = ['', 'gray', 'grey', 'slate', 'zinc', 'neutral', 'default'];
+            if (in_array($rawColor, $neutralColors, true)) {
                 $color = match ($primary->status) {
                     'absent' => 'red',
                     'late', 'early_leave' => 'orange',
                     default => str_contains($typeName, '病假') ? 'purple' : (str_contains($typeName, '生理') ? 'pink' : 'blue'),
                 };
+            } else {
+                $color = $rawColor;
+            }
+
+            // 按 4 级优先级忠实还原真实课节名：periodMap -> 单条记录 period_name_snapshot -> details.period_names -> 兜底第N节
+            $snapshotByPeriodId = [];
+            $snapshotList = [];
+            $detailPeriodNames = [];
+            foreach ($group['records'] as $recItem) {
+                $snap = is_string($recItem->period_name_snapshot) ? trim($recItem->period_name_snapshot) : '';
+                if ($snap !== '') {
+                    if ($recItem->period_id !== null) {
+                        $snapshotByPeriodId[(int) $recItem->period_id] = $snap;
+                    }
+                    if (!in_array($snap, $snapshotList, true)) {
+                        $snapshotList[] = $snap;
+                    }
+                }
+                $recDetails = is_string($recItem->details) ? json_decode($recItem->details, true) : $recItem->details;
+                if (is_array($recDetails) && !empty($recDetails['period_names']) && is_array($recDetails['period_names'])) {
+                    foreach ($recDetails['period_names'] as $dn) {
+                        $clean = trim((string) $dn);
+                        if ($clean !== '' && !in_array($clean, $detailPeriodNames, true)) {
+                            $detailPeriodNames[] = $clean;
+                        }
+                    }
+                }
             }
 
             $periodIds = array_values(array_unique(array_filter($group['period_ids'], fn ($id) => $id > 0)));
             $periodNames = [];
-            foreach ($periodIds as $pid) {
-                if (isset($periodMap[$pid]['name'])) {
-                    $periodNames[] = (string) $periodMap[$pid]['name'];
-                } elseif (isset($periodMap[(string) $pid]['name'])) {
-                    $periodNames[] = (string) $periodMap[(string) $pid]['name'];
-                } else {
-                    $periodNames[] = "第{$pid}节";
+            if (!empty($periodIds)) {
+                foreach ($periodIds as $pid) {
+                    if (isset($periodMap[$pid]['name']) && trim((string) $periodMap[$pid]['name']) !== '') {
+                        $periodNames[] = trim((string) $periodMap[$pid]['name']);
+                    } elseif (isset($periodMap[(string) $pid]['name']) && trim((string) $periodMap[(string) $pid]['name']) !== '') {
+                        $periodNames[] = trim((string) $periodMap[(string) $pid]['name']);
+                    } elseif (isset($snapshotByPeriodId[$pid])) {
+                        $periodNames[] = $snapshotByPeriodId[$pid];
+                    }
                 }
-            }
-            if (empty($periodNames) && !empty($details['period_names']) && is_array($details['period_names'])) {
-                $periodNames = array_values(array_unique(array_filter(array_map(
-                    fn ($n) => trim((string) $n),
-                    $details['period_names']
-                ))));
+                if (empty($periodNames) && !empty($detailPeriodNames)) {
+                    $periodNames = $detailPeriodNames;
+                } elseif (empty($periodNames) && !empty($snapshotList)) {
+                    $periodNames = $snapshotList;
+                } elseif (empty($periodNames)) {
+                    foreach ($periodIds as $pid) {
+                        $periodNames[] = "第{$pid}节";
+                    }
+                }
+            } elseif (!empty($detailPeriodNames)) {
+                $periodNames = $detailPeriodNames;
+            } elseif (!empty($snapshotList)) {
+                $periodNames = $snapshotList;
             }
 
             $periodText = '';
             $optionRaw = isset($details['option']) ? trim((string) $details['option']) : '';
             if ($sourceType === 'roll_call') {
                 if (!empty($periodNames)) {
-                    $periodText = self::formatAttendancePeriodNames($periodNames);
+                    $periodText = self::formatAttendancePeriodNames($periodNames, '/');
                 } elseif (!empty($details['roll_call_type'])) {
                     $periodText = trim((string) $details['roll_call_type']);
                 } else {
                     $periodText = '点名';
                 }
             } elseif (!empty($periodNames)) {
-                $merged = self::formatAttendancePeriodNames($periodNames);
-                $periodText = count($periodNames) > 1 ? "{$merged}（" . count($periodNames) . "节）" : $merged;
+                $periodText = self::formatAttendancePeriodNames($periodNames, '/');
             } elseif ($optionRaw !== '' && isset($optionMap[$optionRaw])) {
                 $periodText = $optionMap[$optionRaw];
             } else {
@@ -2251,13 +2287,14 @@ class AttendanceController extends Controller
                     $leaveType
                 );
                 if ($compact['option'] !== '') {
-                    $periodText = $compact['option'];
+                    $periodText = preg_replace('/\s*[\(（]\d+节[\)）]$/u', '', $compact['option']) ?: $compact['option'];
+                    $periodText = str_replace('、', '/', $periodText);
                 } elseif (!empty($details['time_slot_name'])) {
                     $periodText = trim((string) $details['time_slot_name']);
                 } elseif (!empty($details['display_label'])) {
-                    $periodText = trim((string) $details['display_label']);
+                    $periodText = str_replace('、', '/', trim((string) $details['display_label']));
                 } elseif (!empty($details['option_label'])) {
-                    $periodText = trim((string) $details['option_label']);
+                    $periodText = str_replace('、', '/', trim((string) $details['option_label']));
                 } else {
                     $periodText = '全天';
                 }

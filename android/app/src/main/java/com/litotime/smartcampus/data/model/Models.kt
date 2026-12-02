@@ -370,18 +370,19 @@ data class LeaveType(
     val mappedAttendanceStatus: String
         get() = if (slug in setOf("late", "absent", "early_leave")) slug else "leave"
 
-    /** 考勤类型徽标色值（未配置时按类型语义给醒目默认色） */
+    /** 考勤类型徽标色值（未配置或配置为中性灰时按类型语义给醒目默认色） */
     val resolvedColorKey: String
         get() {
+            val neutral = setOf("", "gray", "grey", "slate", "zinc", "neutral", "default")
             val c = color.trim()
-            if (c.isNotEmpty() && c != "blue") return c
+            if (c.lowercase() !in neutral && c.lowercase() != "blue") return c
             return when {
                 slug == "absent" || name.contains("旷课") || name.contains("缺勤") -> "red"
                 slug == "late" || name.contains("迟到") -> "orange"
                 slug == "early_leave" || name.contains("早退") -> "orange"
                 name.contains("病假") -> "purple"
                 name.contains("生理") -> "pink"
-                c.isNotEmpty() -> c
+                c.lowercase() !in neutral -> c
                 else -> "blue"
             }
         }
@@ -1033,12 +1034,26 @@ data class PresentDetailRecordItem(
     val note: String? = null,
     val countsAsAbsence: Boolean = true
 ) {
+    val normalizedTypeName: String
+        get() {
+            typeName?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+            var raw = label.trim()
+            if (raw.startsWith("待审·")) raw = raw.removePrefix("待审·")
+            val idx = raw.indexOfFirst { it == '（' || it == '(' }
+            if (idx > 0) {
+                val prefix = raw.substring(0, idx).trim()
+                if (prefix.isNotEmpty()) return prefix
+            }
+            return raw.ifEmpty { "考勤记录" }
+        }
+
     val resolvedColorKey: String
         get() {
+            val neutral = setOf("", "gray", "grey", "slate", "zinc", "neutral", "default")
             val c = color?.trim().orEmpty()
-            if (c.isNotEmpty()) return c
+            if (c.lowercase() !in neutral) return c
             if (approvalStatus == "pending") return "orange"
-            val name = typeName ?: label
+            val name = normalizedTypeName
             return when {
                 status == "absent" || name.contains("旷课") || name.contains("缺勤") -> "red"
                 status == "late" || name.contains("迟到") -> "orange"
@@ -1181,25 +1196,85 @@ object PresentDetailLocalBuilder {
                     else -> primary.titleText
                 }
 
-            val periodText = if (group.periodIds.isNotEmpty()) {
-                val orderedNames = regularPeriods.filter { it.id in group.periodIds }.map { it.name }
-                val merged = PeriodFormatter.mergePeriodNames(
-                    orderedNames.ifEmpty { group.periodIds.map { "第${it}节" } },
-                    separator = "、"
+            val snapshotById = mutableMapOf<Int, String>()
+            val snapshotNames = mutableListOf<String>()
+            val detailNames = mutableListOf<String>()
+            group.records.forEach { r ->
+                r.periodNameSnapshot?.trim()?.takeIf { it.isNotEmpty() }?.let { snap ->
+                    r.periodId?.let { snapshotById[it] = snap }
+                    if (snap !in snapshotNames) snapshotNames.add(snap)
+                }
+                r.detailsPeriodNames.forEach { rawN ->
+                    val clean = rawN.trim()
+                    if (clean.isNotEmpty() && clean !in detailNames) detailNames.add(clean)
+                }
+            }
+
+            val periodText = run {
+                // 1. 优先从 classPeriods 按校园自然顺序精确映射
+                if (group.periodIds.isNotEmpty()) {
+                    val matchedFromConfig = regularPeriods.filter { it.id in group.periodIds }.map { it.name }.filter { it.isNotBlank() }
+                    if (matchedFromConfig.isNotEmpty()) {
+                        val merged = PeriodFormatter.mergePeriodNames(matchedFromConfig, separator = "/")
+                        if (merged.isNotBlank()) return@run merged
+                    }
+                }
+                // 2. 其次从记录快照或 details.period_names 还原真实课节名
+                if (group.periodIds.isNotEmpty()) {
+                    val fromSnap = group.periodIds.mapNotNull { snapshotById[it] }
+                    if (fromSnap.isNotEmpty()) {
+                        val merged = PeriodFormatter.mergePeriodNames(fromSnap, separator = "/")
+                        if (merged.isNotBlank()) return@run merged
+                    }
+                }
+                if (detailNames.isNotEmpty()) {
+                    val merged = PeriodFormatter.mergePeriodNames(detailNames, separator = "/")
+                    if (merged.isNotBlank()) return@run merged
+                }
+                if (snapshotNames.isNotEmpty()) {
+                    val merged = PeriodFormatter.mergePeriodNames(snapshotNames, separator = "/")
+                    if (merged.isNotBlank()) return@run merged
+                }
+                // 3. 其次从后端 overview 已生成的 display_label / option_label / time_slot_name 提取并转为 "/" 格式
+                val candidates = listOf(
+                    primary.detailsDisplayLabel,
+                    primary.detailText,
+                    primary.detailsOptionLabel,
+                    primary.detailsTimeSlotName,
+                    primary.rollCallType,
+                    group.periodDetailText
                 )
-                if (merged.isNotEmpty()) {
-                    if (group.periodIds.size > 1) "$merged（${group.periodIds.size}节）" else merged
-                } else "全天"
-            } else {
-                val raw = group.periodDetailText.trim()
-                if (raw.isNotEmpty()) {
-                    PeriodFormatter.compactCalendarOption(raw).first.ifEmpty { raw }
-                } else "全天"
+                for (cand in candidates) {
+                    val cleaned = normalizePeriodSlashText(cand, typeName)
+                    if (cleaned.isNotBlank()) return@run cleaned
+                }
+                // 4. 最后兜底 option 或 periodIds
+                when (primary.detailsOption) {
+                    "full_day", "all_day" -> return@run "全天"
+                    "morning_half", "am" -> return@run "上午"
+                    "afternoon_half", "pm" -> return@run "下午"
+                    "morning_exercise" -> return@run "早操"
+                    "evening_exercise" -> return@run "晚操"
+                }
+                if (group.periodIds.isNotEmpty()) {
+                    val merged = PeriodFormatter.mergePeriodNames(group.periodIds.map { "第${it}节" }, separator = "/")
+                    if (merged.isNotBlank()) return@run merged
+                }
+                "全天"
             }
 
             val isPending = primary.isSelfApplied && primary.approvalStatus == "pending"
             val label = "${if (isPending) "待审·" else ""}$typeName（$periodText）"
-            val colorKey = matchedType?.resolvedColorKey?.takeIf { it.isNotBlank() } ?: primary.badgeColorKey
+            val neutralColors = setOf("", "gray", "grey", "slate", "zinc", "neutral", "default")
+            val colorKey = when {
+                matchedType != null && matchedType.resolvedColorKey.lowercase() !in neutralColors -> matchedType.resolvedColorKey
+                primary.badgeColorKey.lowercase() !in neutralColors -> primary.badgeColorKey
+                primary.status == "absent" || typeName.contains("旷课") || typeName.contains("缺勤") -> "red"
+                primary.status == "late" || typeName.contains("迟到") || primary.status == "early_leave" || typeName.contains("早退") -> "orange"
+                typeName.contains("病假") -> "purple"
+                typeName.contains("生理") -> "pink"
+                else -> "blue"
+            }
             val countsAsAbsence = primary.status in setOf("absent", "leave", "excused") && (matchedType?.countsAsAbsence ?: true)
             val cleanNote = group.remark?.trim()?.takeIf { it.isNotEmpty() && it != periodText && it != typeName }
 
@@ -1215,6 +1290,30 @@ object PresentDetailLocalBuilder {
                 countsAsAbsence = countsAsAbsence
             )
         }
+    }
+
+    private val trailingCountRegex = Regex("""\s*[(（]\d+节[)）]$""")
+
+    private fun normalizePeriodSlashText(raw: String?, typeName: String): String {
+        var text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return ""
+        listOf("(" to ")", "（" to "）").forEach { (open, close) ->
+            val prefix = "$typeName$open"
+            if (text.startsWith(prefix) && text.endsWith(close)) {
+                text = text.removePrefix(prefix).removeSuffix(close).trim()
+            }
+        }
+        val dotIdx = text.indexOf(" · ")
+        if (dotIdx > 0) {
+            val left = text.substring(0, dotIdx).trim()
+            if (left.isNotEmpty()) text = left
+        }
+        text = text.replace(trailingCountRegex, "").trim()
+        val compacted = PeriodFormatter.compactCalendarOption(text).first
+        if (compacted.isNotEmpty()) {
+            return compacted.replace(trailingCountRegex, "").trim().replace("、", "/")
+        }
+        return text.replace("、", "/")
     }
 
     fun evaluateIsAbsentToday(

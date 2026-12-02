@@ -6,16 +6,17 @@ enum SCTheme {
     static let background = Color(.systemGroupedBackground)
     static let cardBackground = Color(.secondarySystemGroupedBackground)
 
-    /// 映射后端配置的色值字符串（对齐 Web 端 colorStyles）
+    /// 映射后端配置的色值字符串（对齐 Web 端 colorStyles，支持常见色名与十六进制色值）
     static func color(for key: String?) -> Color {
-        switch key?.lowercased() {
-        case "green", "emerald", "present", "approved", "completed":
+        let cleaned = key?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        switch cleaned {
+        case "green", "emerald", "lime", "present", "approved", "completed":
             return .green
         case "blue", "sky", "excused", "leave":
             return .blue
         case "indigo":
             return .indigo
-        case "purple":
+        case "purple", "violet", "fuchsia":
             return .purple
         case "cyan", "teal":
             return .cyan
@@ -28,8 +29,23 @@ enum SCTheme {
         case "pink":
             return .pink
         default:
+            if cleaned.hasPrefix("#"), let hexColor = Color(scHex: cleaned) {
+                return hexColor
+            }
             return .secondary
         }
+    }
+}
+
+private extension Color {
+    init?(scHex: String) {
+        var hex = scHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if hex.hasPrefix("#") { hex.removeFirst() }
+        guard hex.count == 6, let val = UInt64(hex, radix: 16) else { return nil }
+        let r = Double((val >> 16) & 0xFF) / 255.0
+        let g = Double((val >> 8) & 0xFF) / 255.0
+        let b = Double(val & 0xFF) / 255.0
+        self.init(red: r, green: g, blue: b)
     }
 }
 

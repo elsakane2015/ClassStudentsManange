@@ -509,5 +509,34 @@ class CalendarSummaryEveningStudyTest extends TestCase
         $this->assertContains('迟到（早读）', $labels);
         $this->assertContains('待审·病假（早操）', $labels);
         $this->assertFalse($mixedRes['record_items'][0]['counts_as_absence']);
+
+        // 3. 9 节病假应忠实还原为「病假（早读/早操/第1-6节/晚操）」，且当 leave_type.color 为 gray 时自动按语义着色为 purple
+        $graySickType = new LeaveType(['id' => 9, 'name' => '病假', 'slug' => 'sick', 'color' => 'gray', 'counts_as_absence' => true]);
+        $multiPeriodRecords = [];
+        for ($pid = 1; $pid <= 9; $pid++) {
+            $rec = new AttendanceRecord();
+            $rec->setRawAttributes([
+                'id' => 200 + $pid,
+                'date' => '2026-12-02',
+                'period_id' => $pid,
+                'period_name_snapshot' => $periodMap[$pid]['name'],
+                'status' => 'leave',
+                'leave_type_id' => 9,
+                'leave_batch_id' => 'batch-9p',
+                'is_self_applied' => true,
+                'approval_status' => 'approved',
+                'source_type' => 'self_applied',
+                'scene' => 'regular',
+                'reason' => '尾椎骨疼',
+                'details' => json_encode([]),
+            ]);
+            $rec->setRelation('leaveType', $graySickType);
+            $multiPeriodRecords[] = $rec;
+        }
+        // 即使 periodMap 为空，也应通过 period_name_snapshot 忠实还原为 早读/早操/第1-6节/晚操，而非 第1-9节
+        $ninePeriodRes = AttendanceController::summarizePresentDetailRecords($multiPeriodRecords, 'today', []);
+        $this->assertSame('病假（早读/早操/第1-6节/晚操）', $ninePeriodRes['detail_summary']);
+        $this->assertSame('purple', $ninePeriodRes['record_items'][0]['color']);
+        $this->assertSame('尾椎骨疼', $ninePeriodRes['record_items'][0]['note']);
     }
 }
