@@ -74,7 +74,7 @@ enum RollCallRepository {
         periodIds: [Int] = [],
         isActive: Bool = true
     ) async throws -> RollCallType {
-        var body: [String: Any] = [
+        let body: [String: Any] = [
             "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
             "absent_status": absentStatus,
             "is_active": isActive,
