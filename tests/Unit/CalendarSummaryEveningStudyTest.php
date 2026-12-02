@@ -376,4 +376,138 @@ class CalendarSummaryEveningStudyTest extends TestCase
         $this->assertFalse(AttendanceController::canAccessCalendarSummary($parent));
         $this->assertFalse(AttendanceController::canAccessCalendarSummary(null));
     }
+
+    public function test_present_detail_filter_excludes_absent_students_from_has_record(): void
+    {
+        $normalPresent = ['is_present' => true, 'has_records' => false];
+        $presentWithRecord = ['is_present' => true, 'has_records' => true];
+        $absentStudent = ['is_present' => false, 'has_records' => true];
+
+        // 全部：均包含
+        $this->assertTrue(AttendanceController::matchesPresentDetailFilter($normalPresent, 'all'));
+        $this->assertTrue(AttendanceController::matchesPresentDetailFilter($presentWithRecord, 'all'));
+        $this->assertTrue(AttendanceController::matchesPresentDetailFilter($absentStudent, 'all'));
+
+        // 出勤：未达缺勤标准
+        $this->assertTrue(AttendanceController::matchesPresentDetailFilter($normalPresent, 'present'));
+        $this->assertTrue(AttendanceController::matchesPresentDetailFilter($presentWithRecord, 'present'));
+        $this->assertFalse(AttendanceController::matchesPresentDetailFilter($absentStudent, 'present'));
+
+        // 缺勤：达到缺勤标准
+        $this->assertFalse(AttendanceController::matchesPresentDetailFilter($normalPresent, 'absent'));
+        $this->assertFalse(AttendanceController::matchesPresentDetailFilter($presentWithRecord, 'absent'));
+        $this->assertTrue(AttendanceController::matchesPresentDetailFilter($absentStudent, 'absent'));
+
+        // 有记录：仅显示除了达到缺勤标准以外的所有有考勤记录学生
+        $this->assertFalse(AttendanceController::matchesPresentDetailFilter($normalPresent, 'has_record'));
+        $this->assertTrue(AttendanceController::matchesPresentDetailFilter($presentWithRecord, 'has_record'));
+        $this->assertFalse(AttendanceController::matchesPresentDetailFilter($absentStudent, 'has_record'));
+    }
+
+    public function test_summarizes_present_detail_records_with_full_day_and_merged_periods(): void
+    {
+        $periodMap = [
+            1 => ['id' => 1, 'name' => '早读'],
+            2 => ['id' => 2, 'name' => '早操'],
+            3 => ['id' => 3, 'name' => '第1节'],
+            4 => ['id' => 4, 'name' => '第2节'],
+            5 => ['id' => 5, 'name' => '第3节'],
+            6 => ['id' => 6, 'name' => '第4节'],
+            7 => ['id' => 7, 'name' => '第5节'],
+            8 => ['id' => 8, 'name' => '第6节'],
+            9 => ['id' => 9, 'name' => '晚操'],
+        ];
+
+        $sickType = new LeaveType(['id' => 1, 'name' => '病假', 'slug' => 'sick', 'color' => 'purple', 'counts_as_absence' => true]);
+        $specialType = new LeaveType(['id' => 2, 'name' => '特殊', 'slug' => 'special', 'color' => 'blue', 'counts_as_absence' => false]);
+
+        // 1. 全天病假 -> 病假（全天）
+        $fullDaySick = new AttendanceRecord();
+        $fullDaySick->setRawAttributes([
+            'id' => 101,
+            'date' => '2026-12-02',
+            'period_id' => null,
+            'status' => 'leave',
+            'leave_type_id' => 1,
+            'is_self_applied' => true,
+            'approval_status' => 'approved',
+            'source_type' => 'self_applied',
+            'scene' => 'regular',
+            'reason' => '发烧居家休息',
+            'details' => json_encode(['option' => 'full_day']),
+        ]);
+        $fullDaySick->setRelation('leaveType', $sickType);
+
+        $fullRes = AttendanceController::summarizePresentDetailRecords([$fullDaySick], 'today', $periodMap);
+        $this->assertSame('病假（全天）', $fullRes['detail_summary']);
+        $this->assertCount(1, $fullRes['record_items']);
+        $this->assertSame('病假（全天）', $fullRes['record_items'][0]['label']);
+        $this->assertSame('发烧居家休息', $fullRes['record_items'][0]['note']);
+        $this->assertTrue($fullRes['record_items'][0]['counts_as_absence']);
+
+        // 2. 非缺勤假类（特殊全天）+ 迟到（早读）+ 待审单节病假（早操）
+        $specialRec = new AttendanceRecord();
+        $specialRec->setRawAttributes([
+            'id' => 102,
+            'date' => '2026-12-02',
+            'period_id' => null,
+            'status' => 'excused',
+            'leave_type_id' => 2,
+            'source_type' => 'manual',
+            'scene' => 'regular',
+            'details' => json_encode(['option' => 'full_day', 'text' => '技能训练']),
+        ]);
+        $specialRec->setRelation('leaveType', $specialType);
+
+        $lateRec = new AttendanceRecord();
+        $lateRec->setRawAttributes([
+            'id' => 103,
+            'date' => '2026-12-02',
+            'period_id' => 1,
+            'status' => 'late',
+            'leave_type_id' => null,
+            'source_type' => 'manual',
+            'scene' => 'regular',
+            'details' => json_encode([]),
+        ]);
+
+        $pendingSick = new AttendanceRecord();
+        $pendingSick->setRawAttributes([
+            'id' => 104,
+            'date' => '2026-12-02',
+            'period_id' => 2,
+            'status' => 'leave',
+            'leave_type_id' => 1,
+            'is_self_applied' => true,
+            'approval_status' => 'pending',
+            'source_type' => 'self_applied',
+            'scene' => 'regular',
+            'details' => json_encode([]),
+        ]);
+        $pendingSick->setRelation('leaveType', $sickType);
+
+        // 被驳回的记录必须忽略
+        $rejectedRec = new AttendanceRecord();
+        $rejectedRec->setRawAttributes([
+            'id' => 105,
+            'date' => '2026-12-02',
+            'period_id' => 3,
+            'status' => 'leave',
+            'leave_type_id' => 1,
+            'is_self_applied' => true,
+            'approval_status' => 'rejected',
+            'source_type' => 'self_applied',
+            'scene' => 'regular',
+            'details' => json_encode([]),
+        ]);
+        $rejectedRec->setRelation('leaveType', $sickType);
+
+        $mixedRes = AttendanceController::summarizePresentDetailRecords([$specialRec, $lateRec, $pendingSick, $rejectedRec], 'today', $periodMap);
+        $this->assertSame(3, $mixedRes['record_count']);
+        $labels = array_column($mixedRes['record_items'], 'label');
+        $this->assertContains('特殊（全天）', $labels);
+        $this->assertContains('迟到（早读）', $labels);
+        $this->assertContains('待审·病假（早操）', $labels);
+        $this->assertFalse($mixedRes['record_items'][0]['counts_as_absence']);
+    }
 }

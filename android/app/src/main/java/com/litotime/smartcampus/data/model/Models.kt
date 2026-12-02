@@ -362,6 +362,7 @@ data class LeaveType(
     val genderRestriction: String,
     val color: String,
     val displayUnit: String,
+    val countsAsAbsence: Boolean = true,
     val limitDays: Int?,
     val limitTimes: Int?
 ) {
@@ -411,6 +412,7 @@ data class LeaveType(
                 genderRestriction = o.str("gender_restriction") ?: "all",
                 color = o.str("color") ?: "blue",
                 displayUnit = o.str("display_unit") ?: "次",
+                countsAsAbsence = o.boolVal("counts_as_absence", true),
                 limitDays = o.intOrNull("limit_days"),
                 limitTimes = o.intOrNull("limit_times")
             )
@@ -1020,6 +1022,61 @@ data class OverviewDepartment(
     }
 }
 
+data class PresentDetailRecordItem(
+    val date: String? = null,
+    val typeName: String? = null,
+    val periodText: String? = null,
+    val label: String,
+    val color: String? = null,
+    val status: String? = null,
+    val approvalStatus: String? = null,
+    val note: String? = null,
+    val countsAsAbsence: Boolean = true
+) {
+    val resolvedColorKey: String
+        get() {
+            val c = color?.trim().orEmpty()
+            if (c.isNotEmpty()) return c
+            if (approvalStatus == "pending") return "orange"
+            val name = typeName ?: label
+            return when {
+                status == "absent" || name.contains("旷课") || name.contains("缺勤") -> "red"
+                status == "late" || name.contains("迟到") -> "orange"
+                status == "early_leave" || name.contains("早退") -> "orange"
+                name.contains("病假") -> "purple"
+                name.contains("生理") -> "pink"
+                else -> "blue"
+            }
+        }
+
+    fun displayText(scopeKey: String): String {
+        if (scopeKey == "today") return label
+        val cleanDate = SCDateFormatter.normalizeDateKey(date)
+        if (cleanDate.length >= 10) {
+            return "${cleanDate.drop(5)} $label"
+        }
+        return label
+    }
+
+    companion object {
+        fun fromJson(o: JsonObject): PresentDetailRecordItem? {
+            val label = o.str("label")?.trim().orEmpty()
+            if (label.isEmpty()) return null
+            return PresentDetailRecordItem(
+                date = o.str("date"),
+                typeName = o.str("type_name"),
+                periodText = o.str("period_text"),
+                label = label,
+                color = o.str("color"),
+                status = o.str("status"),
+                approvalStatus = o.str("approval_status"),
+                note = o.str("note")?.takeIf { it.isNotBlank() },
+                countsAsAbsence = o.boolVal("counts_as_absence", true)
+            )
+        }
+    }
+}
+
 data class PresentDetailStudent(
     val id: Int,
     val name: String,
@@ -1027,15 +1084,51 @@ data class PresentDetailStudent(
     val className: String?,
     val attendanceRate: Double,
     val presentDays: Int = 0,
+    val absentDays: Int = 0,
     val totalDays: Int = 0,
     val isPresent: Boolean = attendanceRate >= 100.0,
-    val hasRecords: Boolean = attendanceRate < 100.0
+    val hasRecords: Boolean = attendanceRate < 100.0,
+    val hasNonAbsentRecords: Boolean? = null,
+    val recordCount: Int = 0,
+    val detailSummary: String = "",
+    val recordItems: List<PresentDetailRecordItem> = emptyList()
 ) {
+    val hasAnyRecordsEffective: Boolean
+        get() = recordItems.isNotEmpty() || detailSummary.isNotBlank() || hasRecords || attendanceRate < 100.0
+
+    /** 「有记录」筛选：排除达到缺勤标准以外的所有有考勤记录学生 */
+    val hasNonAbsentRecordsEffective: Boolean
+        get() = hasNonAbsentRecords ?: (isPresent && hasAnyRecordsEffective)
+
+    val displayItems: List<PresentDetailRecordItem>
+        get() = when {
+            recordItems.isNotEmpty() -> recordItems
+            detailSummary.isNotBlank() -> listOf(
+                PresentDetailRecordItem(
+                    label = detailSummary,
+                    color = if (isPresent) "orange" else "red",
+                    status = if (isPresent) "leave" else "absent"
+                )
+            )
+            else -> emptyList()
+        }
+
     companion object {
         fun fromJson(o: JsonObject): PresentDetailStudent {
             val rate = o.doubleVal("attendance_rate")
             val isPresent = if (o.containsKey("is_present")) o.boolVal("is_present", rate >= 100.0) else rate >= 100.0
-            val hasRecords = if (o.containsKey("has_records")) o.boolVal("has_records", rate < 100.0) else rate < 100.0
+            val items = o.arrOrEmpty("record_items").mapNotNull { it.asObjectOrNull()?.let(PresentDetailRecordItem::fromJson) }
+            val detailSummary = o.str("detail_summary").orEmpty()
+            val hasRecords = if (o.containsKey("has_records")) {
+                o.boolVal("has_records", rate < 100.0)
+            } else {
+                items.isNotEmpty() || detailSummary.isNotBlank() || rate < 100.0
+            }
+            val hasNonAbsent = if (o.containsKey("has_non_absent_records")) {
+                o.boolVal("has_non_absent_records", isPresent && hasRecords)
+            } else {
+                isPresent && hasRecords
+            }
             return PresentDetailStudent(
                 id = o.intVal("id"),
                 name = o.str("name").orEmpty(),
@@ -1043,11 +1136,187 @@ data class PresentDetailStudent(
                 className = o.str("class_name"),
                 attendanceRate = rate,
                 presentDays = o.intVal("present_days"),
+                absentDays = o.intVal("absent_days"),
                 totalDays = o.intVal("total_days"),
                 isPresent = isPresent,
-                hasRecords = hasRecords
+                hasRecords = hasRecords,
+                hasNonAbsentRecords = hasNonAbsent,
+                recordCount = o.intVal("record_count", items.size),
+                detailSummary = detailSummary,
+                recordItems = items
             )
         }
+    }
+}
+
+object PresentDetailLocalBuilder {
+    fun buildRecordItems(
+        records: List<AttendanceRecord>,
+        dateKey: String,
+        classPeriods: List<ClassPeriod>,
+        timeSlots: List<TimeSlot>,
+        leaveTypes: List<LeaveType>
+    ): List<PresentDetailRecordItem> {
+        val regularPeriods = classPeriods.filter { it.isActive && !it.isEveningStudy }.ifEmpty { classPeriods }
+        val leaveTypeById = leaveTypes.associateBy { it.id }
+        val dailyValid = records.filter { rec ->
+            (rec.scene ?: "regular") != "evening_study" &&
+                !rec.isNormalPresentRecord &&
+                rec.status != "present" &&
+                rec.approvalStatus != "rejected"
+        }
+        if (dailyValid.isEmpty()) return emptyList()
+
+        val groups = DayRecordGroup.build(dailyValid, regularPeriods, timeSlots, groupByDate = false)
+        return groups.map { group ->
+            val primary = group.primary
+            val matchedType = primary.leaveTypeId?.let { leaveTypeById[it] }
+            val typeName = primary.leaveTypeName?.trim()?.takeIf { it.isNotEmpty() }
+                ?: matchedType?.name?.trim()?.takeIf { it.isNotEmpty() }
+                ?: when (primary.status) {
+                    "absent" -> "旷课"
+                    "late" -> "迟到"
+                    "early_leave" -> "早退"
+                    "leave", "excused" -> "请假"
+                    else -> primary.titleText
+                }
+
+            val periodText = if (group.periodIds.isNotEmpty()) {
+                val orderedNames = regularPeriods.filter { it.id in group.periodIds }.map { it.name }
+                val merged = PeriodFormatter.mergePeriodNames(
+                    orderedNames.ifEmpty { group.periodIds.map { "第${it}节" } },
+                    separator = "、"
+                )
+                if (merged.isNotEmpty()) {
+                    if (group.periodIds.size > 1) "$merged（${group.periodIds.size}节）" else merged
+                } else "全天"
+            } else {
+                val raw = group.periodDetailText.trim()
+                if (raw.isNotEmpty()) {
+                    PeriodFormatter.compactCalendarOption(raw).first.ifEmpty { raw }
+                } else "全天"
+            }
+
+            val isPending = primary.isSelfApplied && primary.approvalStatus == "pending"
+            val label = "${if (isPending) "待审·" else ""}$typeName（$periodText）"
+            val colorKey = matchedType?.resolvedColorKey?.takeIf { it.isNotBlank() } ?: primary.badgeColorKey
+            val countsAsAbsence = primary.status in setOf("absent", "leave", "excused") && (matchedType?.countsAsAbsence ?: true)
+            val cleanNote = group.remark?.trim()?.takeIf { it.isNotEmpty() && it != periodText && it != typeName }
+
+            PresentDetailRecordItem(
+                date = dateKey,
+                typeName = typeName,
+                periodText = periodText,
+                label = label,
+                color = colorKey,
+                status = primary.status,
+                approvalStatus = primary.approvalStatus,
+                note = cleanNote,
+                countsAsAbsence = countsAsAbsence
+            )
+        }
+    }
+
+    fun evaluateIsAbsentToday(
+        records: List<AttendanceRecord>,
+        leaveTypes: List<LeaveType>,
+        absentThreshold: Int = 6
+    ): Boolean {
+        val leaveTypeById = leaveTypes.associateBy { it.id }
+        val fullDayOptions = setOf("full_day", "all_day", "morning_half", "afternoon_half")
+        var countablePeriodCount = 0
+
+        for (rec in records) {
+            if ((rec.scene ?: "regular") == "evening_study") continue
+            if (rec.approvalStatus == "rejected") continue
+            if (rec.status !in setOf("absent", "leave", "excused")) continue
+            val matchedType = rec.leaveTypeId?.let { leaveTypeById[it] }
+            if (matchedType != null && !matchedType.countsAsAbsence) continue
+
+            if (rec.periodId != null) {
+                countablePeriodCount += 1
+            } else {
+                val pIds = rec.periodIdsInDetails
+                val isFullDay = (rec.detailsOption ?: "") in fullDayOptions
+                if (pIds.isNotEmpty() && !isFullDay) {
+                    countablePeriodCount += pIds.size
+                } else {
+                    return true
+                }
+            }
+        }
+        return countablePeriodCount >= absentThreshold.coerceAtLeast(1)
+    }
+
+    fun enrichTodayStudents(
+        students: List<PresentDetailStudent>,
+        overview: List<OverviewDepartment>,
+        dateKey: String,
+        classPeriods: List<ClassPeriod>,
+        timeSlots: List<TimeSlot>,
+        leaveTypes: List<LeaveType>
+    ): List<PresentDetailStudent> {
+        val recordsByStudentId = mutableMapOf<Int, List<AttendanceRecord>>()
+        overview.forEach { dept ->
+            dept.classes.forEach { cls ->
+                cls.students.forEach { st -> recordsByStudentId[st.id] = st.attendance }
+            }
+        }
+        return students.map { s ->
+            if (s.recordItems.isNotEmpty() || s.detailSummary.isNotBlank()) return@map s
+            val rawRecs = recordsByStudentId[s.id].orEmpty()
+            if (rawRecs.isEmpty()) return@map s
+            val items = buildRecordItems(rawRecs, dateKey, classPeriods, timeSlots, leaveTypes)
+            if (items.isEmpty()) return@map s
+            s.copy(
+                hasRecords = true,
+                hasNonAbsentRecords = s.isPresent,
+                recordCount = items.size,
+                detailSummary = items.joinToString(" · ") { it.label },
+                recordItems = items
+            )
+        }
+    }
+
+    fun buildTodayStudentsFromOverview(
+        overview: List<OverviewDepartment>,
+        dateKey: String,
+        classPeriods: List<ClassPeriod>,
+        timeSlots: List<TimeSlot>,
+        leaveTypes: List<LeaveType>,
+        absentThreshold: Int = 6
+    ): List<PresentDetailStudent> {
+        val result = mutableListOf<PresentDetailStudent>()
+        overview.forEach { dept ->
+            dept.classes.forEach { cls ->
+                cls.students.forEach { st ->
+                    val rawRecs = st.attendance
+                    val items = buildRecordItems(rawRecs, dateKey, classPeriods, timeSlots, leaveTypes)
+                    val isAbsent = evaluateIsAbsentToday(rawRecs, leaveTypes, absentThreshold)
+                    val isPresent = !isAbsent
+                    val hasRec = items.isNotEmpty()
+                    result.add(
+                        PresentDetailStudent(
+                            id = st.id,
+                            name = st.name,
+                            studentNo = st.studentNo,
+                            className = cls.name,
+                            attendanceRate = if (isPresent) 100.0 else 0.0,
+                            presentDays = if (isPresent) 1 else 0,
+                            absentDays = if (isAbsent) 1 else 0,
+                            totalDays = 1,
+                            isPresent = isPresent,
+                            hasRecords = hasRec,
+                            hasNonAbsentRecords = isPresent && hasRec,
+                            recordCount = items.size,
+                            detailSummary = items.joinToString(" · ") { it.label },
+                            recordItems = items
+                        )
+                    )
+                }
+            }
+        }
+        return result.sortedBy { it.studentNo.orEmpty() }
     }
 }
 

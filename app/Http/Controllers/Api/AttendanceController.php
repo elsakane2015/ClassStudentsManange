@@ -48,6 +48,11 @@ class AttendanceController extends Controller
         } elseif (in_array($user->role, ['system_admin', 'school_admin', 'admin'])) {
             $classIds = $activeClassIds;
             $query = \App\Models\Student::whereIn('class_id', $activeClassIds);
+        } elseif ($user->role === 'student' && $user->student && (bool) $user->student->is_class_admin && !empty($user->student->class_id)) {
+            // 班级考勤员仅可查看本班统计（如今日出勤卡片）
+            $classIds = collect([(int) $user->student->class_id])->filter();
+            $query = \App\Models\Student::whereIn('class_id', $classIds);
+            $classTotalStudents = $query->clone()->count();
         } else {
              return response()->json(['error' => 'Unauthorized'], 403);
         }
@@ -87,7 +92,7 @@ class AttendanceController extends Controller
         }
 
         // Apply Role Filters
-        if ($user->role === 'teacher' || $user->role === 'manager') {
+        if (in_array($user->role, ['teacher', 'department_manager', 'manager', 'student'], true)) {
              $attendanceQuery->whereIn('class_id', $classIds);
              // $leaveQuery->whereIn('class_id', $classIds); // Pending requests query
         }
@@ -96,7 +101,7 @@ class AttendanceController extends Controller
         $pendingQuery = AttendanceRecord::withoutGlobalScope('day_attendance')
             ->where('approval_status', 'pending')
             ->where('is_self_applied', true);
-        if ($user->role === 'teacher' || $user->role === 'manager') {
+        if (in_array($user->role, ['teacher', 'department_manager', 'manager', 'student'], true)) {
              $pendingQuery->whereIn('class_id', $classIds);
         }
         $pendingRequests = (int) $pendingQuery->clone()
@@ -318,13 +323,17 @@ class AttendanceController extends Controller
             $today = now()->format('Y-m-d');
             
             // 获取所有 period_id = NULL 的缺勤记录，然后在 PHP 层面判断是否为真正的全天假
-            // 排除 counts_as_absence = false 的请假类型（如活动、学生会等）
+            // 排除 counts_as_absence = false 的请假类型（如活动、学生会等）及已驳回记录
             $nullPeriodRecords = \DB::table('attendance_records')
                 ->whereIn('class_id', $classIds)
                 ->where('date', $today)
                 ->where('counts_in_day_stats', true)
                 ->whereIn('status', ['absent', 'leave', 'excused'])
                 ->whereNull('period_id')
+                ->where(function ($q) {
+                    $q->whereNull('approval_status')
+                      ->orWhere('approval_status', '!=', 'rejected');
+                })
                 ->where(function($q) use ($nonAbsenceLeaveTypeIds) {
                     $q->whereNull('leave_type_id')
                       ->orWhereNotIn('leave_type_id', $nonAbsenceLeaveTypeIds);
@@ -370,13 +379,17 @@ class AttendanceController extends Controller
                 ->keys();
             
             // 方式2：period_id IS NOT NULL 的分节假累计达到阈值的学生
-            // 排除 counts_as_absence = false 的请假类型
+            // 排除 counts_as_absence = false 的请假类型及已驳回记录
             $periodAbsentStudents = \DB::table('attendance_records')
                 ->whereIn('class_id', $classIds)
                 ->where('date', $today)
                 ->where('counts_in_day_stats', true)
                 ->whereIn('status', ['absent', 'leave', 'excused'])
                 ->whereNotNull('period_id')
+                ->where(function ($q) {
+                    $q->whereNull('approval_status')
+                      ->orWhere('approval_status', '!=', 'rejected');
+                })
                 ->where(function($q) use ($nonAbsenceLeaveTypeIds) {
                     $q->whereNull('leave_type_id')
                       ->orWhereNotIn('leave_type_id', $nonAbsenceLeaveTypeIds);
@@ -2015,6 +2028,299 @@ class AttendanceController extends Controller
         ];
     }
 
+    /**
+     * 判断出勤明细筛选器是否命中该学生。
+     * - all: 全部学生
+     * - present: 未达到缺勤标准的学生
+     * - absent: 达到缺勤标准的学生
+     * - has_record: 除了达到缺勤标准以外的所有有考勤记录的学生（is_present && has_records）
+     */
+    public static function matchesPresentDetailFilter(array $student, ?string $filterType): bool
+    {
+        $isPresent = (bool) ($student['is_present'] ?? true);
+        $hasRecords = (bool) ($student['has_records'] ?? false);
+
+        return match ($filterType) {
+            'present' => $isPresent,
+            'absent' => !$isPresent,
+            'has_record' => $isPresent && $hasRecords,
+            default => true,
+        };
+    }
+
+    /**
+     * 将出勤明细（status=present）中单个学生的非正常考勤记录聚合为清晰易读的详细条目，
+     * 例如「病假（全天）」「病假（早读、早操、第1-6节、晚操）」「迟到（早读）」「待审·事假（早操）」。
+     *
+     * @param iterable<int, AttendanceRecord> $records
+     * @param array<int, array<string, mixed>> $periodMap
+     * @return array{detail_summary: string, record_items: array<int, array<string, mixed>>, record_count: int}
+     */
+    public static function summarizePresentDetailRecords(iterable $records, string $scope, array $periodMap = []): array
+    {
+        $items = [];
+        foreach ($records as $record) {
+            if ($record->status === 'present') {
+                continue;
+            }
+            if ($record->approval_status === 'rejected') {
+                continue;
+            }
+            $items[] = $record;
+        }
+
+        if (empty($items)) {
+            return [
+                'detail_summary' => '',
+                'record_items' => [],
+                'record_count' => 0,
+            ];
+        }
+
+        usort($items, static function (AttendanceRecord $a, AttendanceRecord $b): int {
+            $da = $a->date instanceof \Carbon\Carbon ? $a->date->format('Y-m-d') : substr((string) $a->date, 0, 10);
+            $db = $b->date instanceof \Carbon\Carbon ? $b->date->format('Y-m-d') : substr((string) $b->date, 0, 10);
+            if ($da !== $db) {
+                return strcmp($db, $da); // 多日范围按日期倒序，最近在前
+            }
+            return ((int) ($a->period_id ?? 0)) <=> ((int) ($b->period_id ?? 0));
+        });
+
+        $grouped = [];
+        foreach ($items as $record) {
+            $dateKey = $record->date instanceof \Carbon\Carbon
+                ? $record->date->format('Y-m-d')
+                : substr((string) $record->date, 0, 10);
+
+            $details = is_string($record->details) ? json_decode($record->details, true) : $record->details;
+            if (!is_array($details)) {
+                $details = [];
+            }
+
+            $sourceType = $record->source_type ?? 'manual';
+            if ($record->is_self_applied) {
+                $sourceType = 'self_applied';
+            }
+            $scene = $record->scene ?? 'regular';
+
+            if (!empty($record->leave_batch_id)) {
+                $groupKey = implode('|', [
+                    $dateKey,
+                    'batch:' . $record->leave_batch_id,
+                    $scene,
+                    (string) ($record->leave_type_id ?? ''),
+                    (string) $record->status,
+                    (string) ($record->approval_status ?? ''),
+                ]);
+            } elseif ($record->period_id !== null && $sourceType !== 'roll_call') {
+                $groupKey = implode('|', [
+                    $dateKey,
+                    'periods',
+                    $scene,
+                    (string) ($record->leave_type_id ?? ''),
+                    (string) $record->status,
+                    $sourceType,
+                    (string) ($record->approval_status ?? ''),
+                ]);
+            } else {
+                $optionKey = (string) ($details['option'] ?? $details['display_label'] ?? $details['roll_call_type'] ?? '');
+                $periodIdsKey = isset($details['period_ids']) && is_array($details['period_ids'])
+                    ? implode(',', array_map('intval', $details['period_ids']))
+                    : '';
+                $groupKey = implode('|', [
+                    $dateKey,
+                    'single',
+                    $scene,
+                    (string) ($record->leave_type_id ?? ''),
+                    (string) $record->status,
+                    $sourceType,
+                    (string) ($record->approval_status ?? ''),
+                    $optionKey,
+                    $periodIdsKey,
+                    (string) ($details['text'] ?? ''),
+                ]);
+            }
+
+            if (!isset($grouped[$groupKey])) {
+                $grouped[$groupKey] = [
+                    'primary' => $record,
+                    'date' => $dateKey,
+                    'source_type' => $sourceType,
+                    'details' => $details,
+                    'records' => [$record],
+                    'period_ids' => [],
+                ];
+            } else {
+                $grouped[$groupKey]['records'][] = $record;
+            }
+
+            if ($record->period_id !== null) {
+                $grouped[$groupKey]['period_ids'][] = (int) $record->period_id;
+            } elseif (!empty($details['period_ids']) && is_array($details['period_ids'])) {
+                foreach ($details['period_ids'] as $pid) {
+                    $grouped[$groupKey]['period_ids'][] = (int) $pid;
+                }
+            } elseif (!empty($details['periods']) && is_array($details['periods'])) {
+                foreach ($details['periods'] as $pid) {
+                    $grouped[$groupKey]['period_ids'][] = (int) $pid;
+                }
+            }
+        }
+
+        $optionMap = [
+            'full_day' => '全天',
+            'all_day' => '全天',
+            'morning_half' => '上午',
+            'am' => '上午',
+            'afternoon_half' => '下午',
+            'pm' => '下午',
+            'morning_exercise' => '早操',
+            'evening_exercise' => '晚操',
+        ];
+
+        $recordItems = [];
+        $summaryParts = [];
+
+        foreach ($grouped as $group) {
+            /** @var AttendanceRecord $primary */
+            $primary = $group['primary'];
+            $dateKey = $group['date'];
+            $sourceType = $group['source_type'];
+            $details = $group['details'];
+            $leaveType = $primary->relationLoaded('leaveType') ? $primary->leaveType : null;
+
+            $typeName = trim((string) ($leaveType?->name ?? ''));
+            if ($typeName === '') {
+                $typeName = match ($primary->status) {
+                    'absent' => '旷课',
+                    'late' => '迟到',
+                    'early_leave' => '早退',
+                    'leave', 'excused' => '请假',
+                    default => '考勤记录',
+                };
+            }
+
+            $color = trim((string) ($leaveType?->color ?? ''));
+            if ($color === '') {
+                $color = match ($primary->status) {
+                    'absent' => 'red',
+                    'late', 'early_leave' => 'orange',
+                    default => str_contains($typeName, '病假') ? 'purple' : (str_contains($typeName, '生理') ? 'pink' : 'blue'),
+                };
+            }
+
+            $periodIds = array_values(array_unique(array_filter($group['period_ids'], fn ($id) => $id > 0)));
+            $periodNames = [];
+            foreach ($periodIds as $pid) {
+                if (isset($periodMap[$pid]['name'])) {
+                    $periodNames[] = (string) $periodMap[$pid]['name'];
+                } elseif (isset($periodMap[(string) $pid]['name'])) {
+                    $periodNames[] = (string) $periodMap[(string) $pid]['name'];
+                } else {
+                    $periodNames[] = "第{$pid}节";
+                }
+            }
+            if (empty($periodNames) && !empty($details['period_names']) && is_array($details['period_names'])) {
+                $periodNames = array_values(array_unique(array_filter(array_map(
+                    fn ($n) => trim((string) $n),
+                    $details['period_names']
+                ))));
+            }
+
+            $periodText = '';
+            $optionRaw = isset($details['option']) ? trim((string) $details['option']) : '';
+            if ($sourceType === 'roll_call') {
+                if (!empty($periodNames)) {
+                    $periodText = self::formatAttendancePeriodNames($periodNames);
+                } elseif (!empty($details['roll_call_type'])) {
+                    $periodText = trim((string) $details['roll_call_type']);
+                } else {
+                    $periodText = '点名';
+                }
+            } elseif (!empty($periodNames)) {
+                $merged = self::formatAttendancePeriodNames($periodNames);
+                $periodText = count($periodNames) > 1 ? "{$merged}（" . count($periodNames) . "节）" : $merged;
+            } elseif ($optionRaw !== '' && isset($optionMap[$optionRaw])) {
+                $periodText = $optionMap[$optionRaw];
+            } else {
+                $compact = self::formatCompactCalendarOption(
+                    $details,
+                    $periodMap,
+                    $primary->period_id ? (int) $primary->period_id : null,
+                    $sourceType,
+                    $leaveType
+                );
+                if ($compact['option'] !== '') {
+                    $periodText = $compact['option'];
+                } elseif (!empty($details['time_slot_name'])) {
+                    $periodText = trim((string) $details['time_slot_name']);
+                } elseif (!empty($details['display_label'])) {
+                    $periodText = trim((string) $details['display_label']);
+                } elseif (!empty($details['option_label'])) {
+                    $periodText = trim((string) $details['option_label']);
+                } else {
+                    $periodText = '全天';
+                }
+            }
+
+            // 清理 periodText 中可能包含的重复 " · 备注"
+            $note = null;
+            foreach ([$primary->reason, $primary->note, $details['text'] ?? null] as $candidate) {
+                $t = is_string($candidate) ? trim($candidate) : '';
+                if ($t !== '' && $t !== $periodText && $t !== $typeName) {
+                    $note = $t;
+                    break;
+                }
+            }
+            if (str_contains($periodText, ' · ')) {
+                [$leftPart, $rightPart] = explode(' · ', $periodText, 2);
+                $leftPart = trim($leftPart);
+                $rightPart = trim($rightPart);
+                if ($leftPart !== '') {
+                    $periodText = $leftPart;
+                    if ($note === null && $rightPart !== '') {
+                        $note = $rightPart;
+                    }
+                }
+            }
+            if ($periodText === '') {
+                $periodText = '全天';
+            }
+
+            $isPending = (bool) $primary->is_self_applied && $primary->approval_status === 'pending';
+            $prefix = $isPending ? '待审·' : '';
+            $label = "{$prefix}{$typeName}（{$periodText}）";
+
+            $countsAsAbsence = in_array($primary->status, ['absent', 'leave', 'excused'], true)
+                && ($leaveType === null || $leaveType->counts_as_absence !== false);
+
+            $recordItems[] = [
+                'date' => $dateKey,
+                'type_name' => $typeName,
+                'period_text' => $periodText,
+                'label' => $label,
+                'color' => $color,
+                'status' => $primary->status,
+                'approval_status' => $primary->approval_status,
+                'note' => $note,
+                'counts_as_absence' => $countsAsAbsence,
+            ];
+
+            if ($scope === 'today') {
+                $summaryParts[] = $label;
+            } else {
+                $md = strlen($dateKey) >= 10 ? substr($dateKey, 5, 5) : $dateKey;
+                $summaryParts[] = "{$md} {$label}";
+            }
+        }
+
+        return [
+            'detail_summary' => implode(' · ', array_values(array_unique($summaryParts))),
+            'record_items' => $recordItems,
+            'record_count' => count($recordItems),
+        ];
+    }
+
     private function attendanceBatchDisplayKey(AttendanceRecord $record): string
     {
         $date = $record->date instanceof \Carbon\Carbon
@@ -3243,13 +3549,17 @@ class AttendanceController extends Controller
         $nonAbsenceLeaveTypeIds = \App\Models\LeaveType::where('counts_as_absence', false)->pluck('id')->toArray();
         
         // Get all period_id = NULL absence records
-        // 排除 counts_as_absence = false 的请假类型
+        // 排除 counts_as_absence = false 的请假类型及已驳回记录
         $nullPeriodRecords = \DB::table('attendance_records')
             ->whereIn('class_id', $classIds)
-            ->whereBetween('date', [$dateRange['start'], min($dateRange['end'], now()->format('Y-m-d'))])
+            ->whereBetween('date', [$dateRange['start'], $endDate])
             ->where('counts_in_day_stats', true)
             ->whereIn('status', ['absent', 'leave', 'excused'])
             ->whereNull('period_id')
+            ->where(function ($q) {
+                $q->whereNull('approval_status')
+                  ->orWhere('approval_status', '!=', 'rejected');
+            })
             ->where(function($q) use ($nonAbsenceLeaveTypeIds) {
                 $q->whereNull('leave_type_id')
                   ->orWhereNotIn('leave_type_id', $nonAbsenceLeaveTypeIds);
@@ -3288,90 +3598,113 @@ class AttendanceController extends Controller
             }
         }
         
-        // Get period_id IS NOT NULL absences that meet threshold
-        // 排除 counts_as_absence = false 的请假类型
-        $periodAbsences = \DB::table('attendance_records')
+        // Get period_id IS NOT NULL absences per student per date (will merge with null-period period_ids)
+        // 排除 counts_as_absence = false 的请假类型及已驳回记录
+        $periodAbsenceCounts = \DB::table('attendance_records')
             ->whereIn('class_id', $classIds)
-            ->whereBetween('date', [$dateRange['start'], min($dateRange['end'], now()->format('Y-m-d'))])
+            ->whereBetween('date', [$dateRange['start'], $endDate])
             ->where('counts_in_day_stats', true)
             ->whereIn('status', ['absent', 'leave', 'excused'])
             ->whereNotNull('period_id')
+            ->where(function ($q) {
+                $q->whereNull('approval_status')
+                  ->orWhere('approval_status', '!=', 'rejected');
+            })
             ->where(function($q) use ($nonAbsenceLeaveTypeIds) {
                 $q->whereNull('leave_type_id')
                   ->orWhereNotIn('leave_type_id', $nonAbsenceLeaveTypeIds);
             })
             ->select('student_id', 'date', \DB::raw('COUNT(*) as period_count'))
             ->groupBy('student_id', 'date')
-            ->having('period_count', '>=', $absentThreshold)
             ->get();
-        
-        // Process period_id=NULL but actually period-based records
-        $periodAbsentFromNullStudentDates = $periodAbsencesFromNull
-            ->groupBy(fn($r) => $r['date'] . '-' . $r['student_id'])
-            ->filter(fn($records) => $records->sum('period_count') >= $absentThreshold)
-            ->map(function($records) {
-                $first = $records->first();
-                return ['student_id' => $first['student_id'], 'date' => $first['date']];
-            })
+
+        // Merge period counts across both period_id != NULL and period_id == NULL (with period_ids) per student-date
+        $combinedPeriodCounts = [];
+        foreach ($periodAbsenceCounts as $row) {
+            $key = $row->date . '-' . $row->student_id;
+            if (!isset($combinedPeriodCounts[$key])) {
+                $combinedPeriodCounts[$key] = ['student_id' => $row->student_id, 'date' => $row->date, 'period_count' => 0];
+            }
+            $combinedPeriodCounts[$key]['period_count'] += (int) $row->period_count;
+        }
+        foreach ($periodAbsencesFromNull as $row) {
+            $key = $row['date'] . '-' . $row['student_id'];
+            if (!isset($combinedPeriodCounts[$key])) {
+                $combinedPeriodCounts[$key] = ['student_id' => $row['student_id'], 'date' => $row['date'], 'period_count' => 0];
+            }
+            $combinedPeriodCounts[$key]['period_count'] += (int) $row['period_count'];
+        }
+
+        $thresholdPeriodAbsences = collect($combinedPeriodCounts)
+            ->filter(fn ($row) => $row['period_count'] >= $absentThreshold)
+            ->map(fn ($row) => ['student_id' => $row['student_id'], 'date' => $row['date']])
             ->values();
-        
+
         // Merge and calculate absent days per student
-        $allAbsences = $fullDayAbsences
-            ->merge($periodAbsentFromNullStudentDates)
-            ->merge($periodAbsences->map(fn($r) => ['student_id' => $r->student_id, 'date' => $r->date]));
+        $allAbsences = $fullDayAbsences->merge($thresholdPeriodAbsences);
         
         // Calculate absent days per student (unique student-date combinations)
         $absentDaysByStudent = $allAbsences->groupBy('student_id')->map(function($records) {
             return collect($records)->pluck('date')->unique()->count();
         });
         
-        // Get any non-present attendance record count per student (for "has_record" filter)
-        $recordsByStudent = \DB::table('attendance_records')
-            ->whereIn('class_id', $classIds)
-            ->whereBetween('date', [$dateRange['start'], min($dateRange['end'], now()->format('Y-m-d'))])
+        // Load all non-present daily attendance records for detailed display (single query, zero N+1)
+        $periodsConfig = \App\Models\SystemSetting::where('key', 'attendance_periods')->value('value');
+        $periodsArray = json_decode($periodsConfig ?: '[]', true) ?: [];
+        $periodMap = [];
+        foreach ($periodsArray as $p) {
+            if (isset($p['id'])) {
+                $periodMap[(int) $p['id']] = $p;
+            }
+        }
+
+        $detailedRecordsByStudent = AttendanceRecord::whereIn('class_id', $classIds)
+            ->whereBetween('date', [$dateRange['start'], $endDate])
             ->where('counts_in_day_stats', true)
             ->where('status', '!=', 'present')
             ->where(function ($q) {
                 $q->whereNull('approval_status')
                   ->orWhere('approval_status', '!=', 'rejected');
             })
-            ->select('student_id', \DB::raw('COUNT(*) as record_count'))
-            ->groupBy('student_id')
-            ->pluck('record_count', 'student_id');
+            ->with(['leaveType:id,name,slug,color,counts_as_absence'])
+            ->orderBy('date')
+            ->orderBy('period_id')
+            ->orderBy('id')
+            ->get()
+            ->groupBy('student_id');
         
         // Build result
-        $result = $students->map(function($student) use ($totalDays, $absentDaysByStudent, $recordsByStudent, $user) {
+        $result = $students->map(function($student) use ($totalDays, $absentDaysByStudent, $detailedRecordsByStudent, $scope, $periodMap) {
             $absentDays = $absentDaysByStudent->get($student->id, 0);
             $presentDays = max(0, $totalDays - $absentDays);
             $attendanceRate = $totalDays > 0 ? round(($presentDays / $totalDays) * 100, 1) : 100;
-            $hasRecords = $recordsByStudent->get($student->id, 0) > 0;
+            $studentRecords = $detailedRecordsByStudent->get($student->id, collect());
+            $summary = self::summarizePresentDetailRecords($studentRecords, $scope, $periodMap);
+            $hasRecords = $summary['record_count'] > 0;
+            $isPresent = $absentDays == 0;
             
-            $data = [
+            return [
                 'id' => $student->id,
                 'student_no' => $student->student_no,
                 'name' => $student->user->name ?? '未知',
                 'class_name' => $student->schoolClass->name ?? '-',
                 'department_name' => $student->schoolClass->department->name ?? '-',
                 'present_days' => $presentDays,
+                'absent_days' => $absentDays,
                 'total_days' => $totalDays,
                 'attendance_rate' => $attendanceRate,
-                'is_present' => $absentDays == 0, // No absent days = fully present
+                'is_present' => $isPresent, // No absent days = fully present
                 'has_records' => $hasRecords,
+                'has_non_absent_records' => $isPresent && $hasRecords,
+                'record_count' => $summary['record_count'],
+                'detail_summary' => $summary['detail_summary'],
+                'record_items' => $summary['record_items'],
             ];
-            
-            return $data;
         });
         
         // Apply filter if specified
-        if ($filterType === 'present') {
-            // 出勤：没有达到缺勤阈值的学生
-            $result = $result->filter(fn($s) => $s['is_present']);
-        } elseif ($filterType === 'has_record') {
-            // 有记录：该时段存在请假/旷课/迟到/早退等考勤记录的学生
-            $result = $result->filter(fn($s) => $s['has_records']);
-        } elseif ($filterType === 'absent') {
-            // 缺勤：有达到缺勤阈值的学生
-            $result = $result->filter(fn($s) => !$s['is_present']);
+        if ($filterType && $filterType !== 'all') {
+            $result = $result->filter(fn ($s) => self::matchesPresentDetailFilter($s, $filterType));
         }
         
         // Get available departments and classes for filters
@@ -3395,6 +3728,7 @@ class AttendanceController extends Controller
         return response()->json([
             'students' => $result->values(),
             'total_days' => $totalDays,
+            'absent_threshold' => $absentThreshold,
             'filters' => [
                 'departments' => $availableDepartments,
                 'classes' => $availableClasses,
@@ -3421,7 +3755,7 @@ class AttendanceController extends Controller
         // Optional filters for present status
         $departmentId = $request->input('department_id');
         $classId = $request->input('class_id');
-        $filterType = $request->input('filter_type'); // 'all', 'present', 'has_record'
+        $filterType = $request->input('filter_type'); // 'all', 'present', 'absent', 'has_record'
 
         // Get date range based on scope and optional semester_id
         $dateRange = $this->getDateRangeForScope($scope, $semesterId);
@@ -3434,6 +3768,8 @@ class AttendanceController extends Controller
             $classIds = \App\Models\SchoolClass::whereIn('department_id', $deptIds)->pluck('id');
         } elseif (in_array($user->role, ['system_admin', 'school_admin', 'admin'])) {
             $classIds = \App\Models\SchoolClass::pluck('id');
+        } elseif ($user->role === 'student' && $user->student && (bool) $user->student->is_class_admin && !empty($user->student->class_id)) {
+            $classIds = collect([(int) $user->student->class_id])->filter();
         } else {
             return response()->json(['error' => 'Unauthorized'], 403);
         }

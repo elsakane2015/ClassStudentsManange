@@ -1286,6 +1286,8 @@ fun TeacherDashboardScreen(
             semesters = semesters,
             classPeriods = classPeriods,
             timeSlots = timeSlots,
+            leaveTypes = leaveTypes,
+            initialOverview = if (selectedDateKey == LocalDate.now().format(SCDateFormatter.yyyyMMdd)) overview else null,
             onDismiss = { statDetailTarget = null }
         )
     }
@@ -2475,7 +2477,7 @@ private fun StudentManualAttendanceSheet(
     }
 }
 
-private data class StatDetailTarget(
+internal data class StatDetailTarget(
     val title: String,
     val typeName: String?,
     val status: String?,
@@ -2510,13 +2512,15 @@ private enum class StudentRecordScopeMode(val label: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TeacherStatDetailModal(
+internal fun TeacherStatDetailModal(
     target: StatDetailTarget,
     scopeKey: String,
     semesterId: Int?,
     semesters: List<Semester>,
     classPeriods: List<ClassPeriod>,
     timeSlots: List<TimeSlot>,
+    leaveTypes: List<LeaveType> = emptyList(),
+    initialOverview: List<OverviewDepartment>? = null,
     onDismiss: () -> Unit
 ) {
     val repo = SmartCampusApp.container.repository
@@ -2534,12 +2538,12 @@ private fun TeacherStatDetailModal(
 
     val presentCount = remember(presentList) { presentList.count { it.isPresent } }
     val absentCount = remember(presentList) { presentList.count { !it.isPresent } }
-    val hasRecordsCount = remember(presentList) { presentList.count { it.hasRecords } }
+    val hasRecordsCount = remember(presentList) { presentList.count { it.hasNonAbsentRecordsEffective } }
     val filteredPresentList = remember(presentList, presentFilter) {
         when (presentFilter) {
             "present" -> presentList.filter { it.isPresent }
             "absent" -> presentList.filter { !it.isPresent }
-            "has_records" -> presentList.filter { it.hasRecords }
+            "has_records" -> presentList.filter { it.hasNonAbsentRecordsEffective }
             else -> presentList
         }
     }
@@ -2556,7 +2560,48 @@ private fun TeacherStatDetailModal(
     LaunchedEffect(target, scopeKey, semesterId) {
         loading = true
         if (statusKey == "present") {
-            presentList = runCatching { repo.fetchPresentDetails(scopeKey, semesterId) }.getOrDefault(emptyList())
+            val todayKey = LocalDate.now().format(SCDateFormatter.yyyyMMdd)
+            val fetched = runCatching { repo.fetchPresentDetails(scopeKey, semesterId) }.getOrNull()
+            if (fetched != null) {
+                var resolved = fetched
+                if (scopeKey == "today") {
+                    val needsEnrich = resolved.any { s ->
+                        (!s.isPresent || s.hasAnyRecordsEffective) &&
+                            s.recordItems.isEmpty() && s.detailSummary.isBlank()
+                    }
+                    if (needsEnrich) {
+                        val ov = initialOverview?.takeIf { it.isNotEmpty() }
+                            ?: runCatching { repo.fetchAttendanceOverview(todayKey, includeEvening = false) }.getOrNull()
+                        if (!ov.isNullOrEmpty()) {
+                            resolved = PresentDetailLocalBuilder.enrichTodayStudents(
+                                students = resolved,
+                                overview = ov,
+                                dateKey = todayKey,
+                                classPeriods = regularPeriods,
+                                timeSlots = timeSlots,
+                                leaveTypes = leaveTypes
+                            )
+                        }
+                    }
+                }
+                presentList = resolved
+            } else if (scopeKey == "today") {
+                val ov = initialOverview?.takeIf { it.isNotEmpty() }
+                    ?: runCatching { repo.fetchAttendanceOverview(todayKey, includeEvening = false) }.getOrNull()
+                presentList = if (!ov.isNullOrEmpty()) {
+                    PresentDetailLocalBuilder.buildTodayStudentsFromOverview(
+                        overview = ov,
+                        dateKey = todayKey,
+                        classPeriods = regularPeriods,
+                        timeSlots = timeSlots,
+                        leaveTypes = leaveTypes
+                    )
+                } else {
+                    emptyList()
+                }
+            } else {
+                presentList = emptyList()
+            }
         } else {
             otherList = runCatching { repo.fetchNonPresentDetails(scopeKey, statusKey, target.leaveTypeId, semesterId) }.getOrDefault(emptyList())
         }
@@ -2689,6 +2734,8 @@ private fun TeacherStatDetailModal(
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     rowItems.forEach { s ->
                                         val isAbsent = !s.isPresent
+                                        val hasNonAbsent = s.hasNonAbsentRecordsEffective
+                                        val items = s.displayItems
                                         val rateColor = when {
                                             s.attendanceRate >= 95 -> Color(0xFF16A34A)
                                             isAbsent -> Color(0xFFDC2626)
@@ -2718,9 +2765,48 @@ private fun TeacherStatDetailModal(
                                                 if (isAbsent) {
                                                     Spacer(Modifier.width(4.dp))
                                                     Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(Color(0xFFDC2626)))
-                                                } else if (s.hasRecords) {
+                                                } else if (hasNonAbsent) {
                                                     Spacer(Modifier.width(4.dp))
                                                     Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(Color(0xFFEA580C)))
+                                                }
+                                            }
+                                            if (items.isNotEmpty()) {
+                                                Spacer(Modifier.height(6.dp))
+                                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                    items.take(2).forEach { item ->
+                                                        val tint = statusColor(item.resolvedColorKey)
+                                                        Surface(
+                                                            shape = RoundedCornerShape(7.dp),
+                                                            color = tint.copy(alpha = 0.09f),
+                                                            border = BorderStroke(0.7.dp, tint.copy(alpha = 0.22f)),
+                                                            modifier = Modifier.fillMaxWidth()
+                                                        ) {
+                                                            Text(
+                                                                item.displayText(scopeKey),
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                fontWeight = FontWeight.Medium,
+                                                                color = tint,
+                                                                maxLines = 2,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                    if (items.size == 1 && !items.first().note.isNullOrBlank()) {
+                                                        Text(
+                                                            items.first().note.orEmpty(),
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    } else if (items.size > 2) {
+                                                        Text(
+                                                            "+${items.size - 2} 条记录",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -2733,6 +2819,8 @@ private fun TeacherStatDetailModal(
                         LazyColumn(modifier = Modifier.height(440.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(filteredPresentList, key = { it.id }) { s ->
                                 val isAbsent = !s.isPresent
+                                val hasNonAbsent = s.hasNonAbsentRecordsEffective
+                                val items = s.displayItems
                                 val rateColor = when {
                                     s.attendanceRate >= 95 -> Color(0xFF16A34A)
                                     isAbsent -> Color(0xFFDC2626)
@@ -2760,7 +2848,7 @@ private fun TeacherStatDetailModal(
                                                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                                         )
                                                     }
-                                                } else if (s.hasRecords) {
+                                                } else if (hasNonAbsent) {
                                                     Surface(
                                                         shape = RoundedCornerShape(999.dp),
                                                         color = Color(0xFFEA580C).copy(alpha = 0.14f)
@@ -2780,6 +2868,49 @@ private fun TeacherStatDetailModal(
                                         StatusBadge(String.format(Locale.US, "%.1f%%", s.attendanceRate), rateColor)
                                         Spacer(Modifier.width(4.dp))
                                         Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                                    }
+                                    if (items.isNotEmpty()) {
+                                        Spacer(Modifier.height(8.dp))
+                                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                            items.take(4).forEach { item ->
+                                                val tint = statusColor(item.resolvedColorKey)
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = tint.copy(alpha = 0.08f),
+                                                    border = BorderStroke(0.75.dp, tint.copy(alpha = 0.22f)),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Column(modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(tint))
+                                                            Text(
+                                                                item.displayText(scopeKey),
+                                                                style = MaterialTheme.typography.labelMedium,
+                                                                fontWeight = FontWeight.Medium,
+                                                                color = tint
+                                                            )
+                                                        }
+                                                        item.note?.takeIf { it.isNotBlank() }?.let { noteText ->
+                                                            Text(
+                                                                "事由/备注：$noteText",
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                                maxLines = 2,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.padding(start = 12.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (items.size > 4) {
+                                                Text(
+                                                    "还有 ${items.size - 4} 条记录，点击查看全部",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }

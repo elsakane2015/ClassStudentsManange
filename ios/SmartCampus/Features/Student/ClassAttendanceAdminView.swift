@@ -27,6 +27,13 @@ struct ClassAttendanceAdminView: View {
     @State private var showDatePickerSheet = false
 
     @State private var students: [AttendanceOverviewStudent] = []
+    @State private var overviewDepartments: [AttendanceOverviewDepartment] = []
+    @State private var semesters: [Semester] = []
+    @State private var todayPresentCount: Int?
+    @State private var todayTotalCount: Int = 0
+    @State private var todayAbsentCount: Int = 0
+    @State private var todayHasRecordOnlyCount: Int = 0
+    @State private var showTodayAttendanceSheet = false
     @State private var calendarDayRecords: [CalendarSummaryRecord] = []
     @State private var hasCalendarSummaryData = false
     @State private var leaveTypes: [LeaveType] = []
@@ -257,6 +264,23 @@ struct ClassAttendanceAdminView: View {
         )) { payload in
             FullScreenImageSheet(pathOrURL: payload.path)
         }
+        .sheet(isPresented: $showTodayAttendanceSheet) {
+            TeacherStatDetailSheet(
+                scope: "today",
+                semesterId: semesters.first(where: \.isCurrentFlag)?.id ?? semesters.first?.id,
+                semesters: semesters,
+                target: TeacherDashboardView.StatDetailTarget(
+                    title: "本班今日出勤明细",
+                    typeName: nil,
+                    status: "present",
+                    leaveTypeId: nil
+                ),
+                classPeriods: classPeriods,
+                timeSlots: timeSlots,
+                leaveTypes: leaveTypes,
+                initialOverview: isToday && !overviewDepartments.isEmpty ? overviewDepartments : nil
+            )
+        }
         .task {
             await loadInitialConfigAndData()
         }
@@ -333,6 +357,65 @@ struct ClassAttendanceAdminView: View {
 
     @ViewBuilder
     private var summaryTabContent: some View {
+        // 0. 今日出勤卡片（与班主任端一致：点击查看出勤 / 缺勤 / 有记录详细内容）
+        if isToday {
+            Button {
+                showTodayAttendanceSheet = true
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(Color.green.opacity(0.14))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.green)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text("今日出勤")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            if todayAbsentCount > 0 {
+                                Text("缺勤 \(todayAbsentCount)")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.red.opacity(0.13))
+                                    .foregroundStyle(.red)
+                                    .clipShape(Capsule())
+                            }
+                            if todayHasRecordOnlyCount > 0 {
+                                Text("有记录 \(todayHasRecordOnlyCount)")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.13))
+                                    .foregroundStyle(.orange)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                        Text(todayAbsentCount == 0 && todayHasRecordOnlyCount == 0 ? "今日全班正常出勤 · 点看明细" : "出勤人数/总人数 · 点看缺勤与有记录详情")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let present = todayPresentCount, todayTotalCount > 0 {
+                        Text("\(present)/\(todayTotalCount)")
+                            .font(.title3.bold().monospacedDigit())
+                            .foregroundStyle(.green)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(14)
+                .background(SCTheme.cardBackground)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+
         // 1. 整体概览统计卡
         SCCard {
             VStack(alignment: .leading, spacing: 10) {
@@ -717,9 +800,11 @@ struct ClassAttendanceAdminView: View {
         async let typesReq = AttendanceRepository.fetchLeaveTypes()
         async let periodsReq = AttendanceRepository.fetchClassPeriods()
         async let slotsReq = AttendanceRepository.fetchTimeSlots()
+        async let semReq = AttendanceRepository.fetchSemesters()
         leaveTypes = (try? await typesReq) ?? []
         classPeriods = (try? await periodsReq) ?? []
         timeSlots = (try? await slotsReq) ?? []
+        semesters = (try? await semReq) ?? []
         await loadData()
     }
 
@@ -730,23 +815,59 @@ struct ClassAttendanceAdminView: View {
 
         let dk = selectedDateKey
         let mk = selectedMonthKey
+        let loadingToday = isToday
 
         async let overviewTask: [AttendanceOverviewDepartment]? = try? await AttendanceRepository.fetchAttendanceOverview(
             date: dk,
             includeEvening: true
         )
         async let summaryTask: [String: [CalendarSummaryRecord]]? = try? await AttendanceRepository.fetchCalendarSummary(month: mk)
+        async let presentTask: PresentDetailsResponse? = loadingToday
+            ? (try? await AttendanceRepository.fetchPresentDetails(scope: "today"))
+            : nil
 
         let overviewRes = await overviewTask
         let summaryRes = await summaryTask
+        let presentRes = await presentTask
 
         if let overviewRes {
+            overviewDepartments = overviewRes
             students = overviewRes
                 .flatMap { $0.classes ?? [] }
                 .flatMap { $0.students ?? [] }
                 .sorted { ($0.studentNo ?? "") < ($1.studentNo ?? "") }
         } else if summaryRes == nil {
             errorMessage = "加载本班考勤数据失败，请下拉刷新重试"
+        }
+
+        if loadingToday {
+            if let list = presentRes?.students, !list.isEmpty {
+                let total = list.count
+                let presentCnt = list.filter { $0.isPresent?.value ?? (($0.attendanceRate?.value ?? 100) >= 100) }.count
+                todayTotalCount = total
+                todayPresentCount = presentCnt
+                todayAbsentCount = total - presentCnt
+                todayHasRecordOnlyCount = list.filter { s in
+                    if let flag = s.hasNonAbsentRecords?.value { return flag }
+                    let isPres = s.isPresent?.value ?? ((s.attendanceRate?.value ?? 100) >= 100)
+                    let hasAny = (s.hasRecords?.value == true) || !(s.recordItems ?? []).isEmpty
+                    return isPres && hasAny
+                }.count
+            } else if let overviewRes, !overviewRes.isEmpty {
+                let localStudents = PresentDetailLocalBuilder.buildTodayStudentsFromOverview(
+                    overviewRes,
+                    dateKey: dk,
+                    classPeriods: regularPeriods,
+                    timeSlots: timeSlots,
+                    leaveTypes: leaveTypes
+                )
+                let total = localStudents.count
+                let presentCnt = localStudents.filter { $0.isPresent?.value == true }.count
+                todayTotalCount = total
+                todayPresentCount = presentCnt
+                todayAbsentCount = total - presentCnt
+                todayHasRecordOnlyCount = localStudents.filter { $0.hasNonAbsentRecords?.value == true }.count
+            }
         }
 
         if let summaryRes {

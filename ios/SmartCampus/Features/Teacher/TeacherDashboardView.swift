@@ -444,7 +444,9 @@ struct TeacherDashboardView: View {
                     semesters: semesters,
                     target: target,
                     classPeriods: classPeriods,
-                    timeSlots: timeSlots
+                    timeSlots: timeSlots,
+                    leaveTypes: leaveTypes,
+                    initialOverview: selectedDateKey == SCDateFormatter.todayString() ? overview : nil
                 )
             }
             .sheet(isPresented: $showExportSheet) {
@@ -2758,13 +2760,15 @@ private struct StudentRecordTypeFilter: Hashable {
     let leaveTypeId: Int?
 }
 
-private struct TeacherStatDetailSheet: View {
+struct TeacherStatDetailSheet: View {
     let scope: String
     let semesterId: Int?
     let semesters: [Semester]
     let target: TeacherDashboardView.StatDetailTarget
     let classPeriods: [ClassPeriod]
     let timeSlots: [TimeSlot]
+    var leaveTypes: [LeaveType] = []
+    var initialOverview: [AttendanceOverviewDepartment]? = nil
     @Environment(\.dismiss) private var dismiss
 
     private enum PresentDetailFilter: String, CaseIterable, Identifiable {
@@ -2792,9 +2796,19 @@ private struct TeacherStatDetailSheet: View {
         return (s.attendanceRate?.value ?? 100) >= 100
     }
 
-    private func doesStudentHaveRecords(_ s: PresentDetailStudent) -> Bool {
+    private func doesStudentHaveAnyRecords(_ s: PresentDetailStudent) -> Bool {
+        if let items = s.recordItems, !items.isEmpty { return true }
+        if let summary = s.detailSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            return true
+        }
         if let flag = s.hasRecords?.value, flag { return true }
         return (s.attendanceRate?.value ?? 100) < 100
+    }
+
+    /// 「有记录」筛选：显示除了达到缺勤标准以外的所有有考勤记录学生（如未达缺勤阈值的请假、迟到、早退、不计缺勤假类等）
+    private func isStudentHasNonAbsentRecords(_ s: PresentDetailStudent) -> Bool {
+        if let flag = s.hasNonAbsentRecords?.value { return flag }
+        return isStudentPresent(s) && doesStudentHaveAnyRecords(s)
     }
 
     private var presentCount: Int {
@@ -2806,7 +2820,7 @@ private struct TeacherStatDetailSheet: View {
     }
 
     private var hasRecordsCount: Int {
-        presentList.filter { doesStudentHaveRecords($0) }.count
+        presentList.filter { isStudentHasNonAbsentRecords($0) }.count
     }
 
     private var filteredPresentList: [PresentDetailStudent] {
@@ -2818,8 +2832,24 @@ private struct TeacherStatDetailSheet: View {
         case .absent:
             return presentList.filter { !isStudentPresent($0) }
         case .hasRecords:
-            return presentList.filter { doesStudentHaveRecords($0) }
+            return presentList.filter { isStudentHasNonAbsentRecords($0) }
         }
+    }
+
+    private func displayRecordItems(for s: PresentDetailStudent) -> [PresentDetailRecordItem] {
+        if let items = s.recordItems, !items.isEmpty {
+            return items
+        }
+        if let summary = s.detailSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            return [
+                PresentDetailRecordItem(
+                    label: summary,
+                    color: isStudentPresent(s) ? "orange" : "red",
+                    status: isStudentPresent(s) ? "leave" : "absent"
+                )
+            ]
+        }
+        return []
     }
 
     private var activeTypeFilter: StudentRecordTypeFilter? {
@@ -2972,8 +3002,7 @@ private struct TeacherStatDetailSheet: View {
                 defer { isLoading = false }
                 do {
                     if target.status == "present" {
-                        let res = try await AttendanceRepository.fetchPresentDetails(scope: scope, semesterId: semesterId)
-                        presentList = res.students
+                        await loadPresentDetailsWithFallback()
                     } else {
                         nonPresentList = try await AttendanceRepository.fetchNonPresentDetails(
                             scope: scope,
@@ -2986,6 +3015,66 @@ private struct TeacherStatDetailSheet: View {
                     errorMessage = error.localizedDescription
                 }
             }
+        }
+    }
+
+    /// 优先直出后端出勤明细；若老后端未返回 record_items（或班级考勤员访问老后端遇到 403），
+    /// 在「今日」范围内自动基于 overview 本地聚合，确保新旧后端都能完整显示「病假（全天）」等详细内容。
+    private func loadPresentDetailsWithFallback() async {
+        let todayKey = SCDateFormatter.todayString()
+        do {
+            let res = try await AttendanceRepository.fetchPresentDetails(scope: scope, semesterId: semesterId)
+            var students = res.students
+
+            if scope == "today" {
+                let needsEnrich = students.contains { s in
+                    let hasAny = !isStudentPresent(s) || doesStudentHaveAnyRecords(s)
+                    let missingDetail = (s.recordItems ?? []).isEmpty
+                        && (s.detailSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                    return hasAny && missingDetail
+                }
+                if needsEnrich {
+                    let ov: [AttendanceOverviewDepartment]?
+                    if let initial = initialOverview, !initial.isEmpty {
+                        ov = initial
+                    } else {
+                        ov = try? await AttendanceRepository.fetchAttendanceOverview(date: todayKey, includeEvening: false)
+                    }
+                    if let ov, !ov.isEmpty {
+                        students = PresentDetailLocalBuilder.enrichTodayStudents(
+                            students,
+                            withOverview: ov,
+                            dateKey: todayKey,
+                            classPeriods: regularPeriods,
+                            timeSlots: timeSlots,
+                            leaveTypes: leaveTypes
+                        )
+                    }
+                }
+            }
+            presentList = students
+        } catch {
+            // 兼容老后端尚未对班级考勤员放行 /attendance/details 返回 403 的情况
+            if scope == "today" {
+                let ov: [AttendanceOverviewDepartment]?
+                if let initial = initialOverview, !initial.isEmpty {
+                    ov = initial
+                } else {
+                    ov = try? await AttendanceRepository.fetchAttendanceOverview(date: todayKey, includeEvening: false)
+                }
+                if let ov, !ov.isEmpty {
+                    presentList = PresentDetailLocalBuilder.buildTodayStudentsFromOverview(
+                        ov,
+                        dateKey: todayKey,
+                        classPeriods: regularPeriods,
+                        timeSlots: timeSlots,
+                        leaveTypes: leaveTypes
+                    )
+                    errorMessage = nil
+                    return
+                }
+            }
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -3063,45 +3152,89 @@ private struct TeacherStatDetailSheet: View {
 
     private func presentFullCard(_ s: PresentDetailStudent) -> some View {
         let isAbsent = !isStudentPresent(s)
-        let hasRec = doesStudentHaveRecords(s)
-        return HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(s.name)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    if isAbsent {
-                        Text("缺勤")
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.red.opacity(0.14))
-                            .foregroundStyle(.red)
-                            .clipShape(Capsule())
-                    } else if hasRec {
-                        Text("有记录")
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.14))
-                            .foregroundStyle(.orange)
-                            .clipShape(Capsule())
+        let hasNonAbsentRec = isStudentHasNonAbsentRecords(s)
+        let items = displayRecordItems(for: s)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(s.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        if isAbsent {
+                            Text("缺勤")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.red.opacity(0.14))
+                                .foregroundStyle(.red)
+                                .clipShape(Capsule())
+                        } else if hasNonAbsentRec {
+                            Text("有记录")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.14))
+                                .foregroundStyle(.orange)
+                                .clipShape(Capsule())
+                        }
+                    }
+                    Text("\(s.className ?? "") · \(s.studentNo ?? "")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let rate = s.attendanceRate?.value {
+                    StatusBadge(
+                        text: String(format: "%.1f%%", rate),
+                        color: rate >= 95 ? .green : (isAbsent ? .red : .orange)
+                    )
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+
+            if !items.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(items.prefix(4)) { item in
+                        let tint = SCTheme.color(for: item.resolvedColorKey)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Circle()
+                                    .fill(tint)
+                                    .frame(width: 6, height: 6)
+                                Text(item.displayText(scope: scope))
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(tint)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if let note = item.note?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                                Text("事由/备注：\(note)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                    .padding(.leading, 12)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(tint.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(tint.opacity(0.22), lineWidth: 0.75)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    if items.count > 4 {
+                        Text("还有 \(items.count - 4) 条记录，点击查看全部")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 2)
                     }
                 }
-                Text("\(s.className ?? "") · \(s.studentNo ?? "")")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
-            Spacer()
-            if let rate = s.attendanceRate?.value {
-                StatusBadge(
-                    text: String(format: "%.1f%%", rate),
-                    color: rate >= 95 ? .green : (isAbsent ? .red : .orange)
-                )
-            }
-            Image(systemName: "chevron.right")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
         }
         .padding(12)
         .background(SCTheme.cardBackground)
@@ -3111,7 +3244,8 @@ private struct TeacherStatDetailSheet: View {
 
     private func presentCompactCard(_ s: PresentDetailStudent) -> some View {
         let isAbsent = !isStudentPresent(s)
-        let hasRec = doesStudentHaveRecords(s)
+        let hasNonAbsentRec = isStudentHasNonAbsentRecords(s)
+        let items = displayRecordItems(for: s)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(s.name)
@@ -3136,10 +3270,44 @@ private struct TeacherStatDetailSheet: View {
                     Circle()
                         .fill(Color.red)
                         .frame(width: 6, height: 6)
-                } else if hasRec {
+                } else if hasNonAbsentRec {
                     Circle()
                         .fill(Color.orange)
                         .frame(width: 6, height: 6)
+                }
+            }
+
+            if !items.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(items.prefix(2)) { item in
+                        let tint = SCTheme.color(for: item.resolvedColorKey)
+                        Text(item.displayText(scope: scope))
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(tint)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(tint.opacity(0.09))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .stroke(tint.opacity(0.22), lineWidth: 0.7)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    if items.count == 1,
+                       let note = items.first?.note?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !note.isEmpty {
+                        Text(note)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if items.count > 2 {
+                        Text("+\(items.count - 2) 条记录")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }

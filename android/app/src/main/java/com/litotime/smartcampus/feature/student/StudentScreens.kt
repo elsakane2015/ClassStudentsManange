@@ -105,6 +105,8 @@ import com.litotime.smartcampus.core.designsystem.statusColor
 import com.litotime.smartcampus.core.util.PeriodFormatter
 import com.litotime.smartcampus.core.util.SCDateFormatter
 import com.litotime.smartcampus.data.model.*
+import com.litotime.smartcampus.feature.teacher.StatDetailTarget
+import com.litotime.smartcampus.feature.teacher.TeacherStatDetailModal
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -140,6 +142,13 @@ fun StudentDashboardScreen(
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var detailSheet by remember { mutableStateOf<Pair<String, String>?>(null) } // title to statusKey
+    var semesters by remember { mutableStateOf<List<Semester>>(emptyList()) }
+    var todayClassOverview by remember { mutableStateOf<List<OverviewDepartment>>(emptyList()) }
+    var todayClassPresentCount by remember { mutableStateOf<Int?>(null) }
+    var todayClassTotalCount by remember { mutableStateOf(0) }
+    var todayClassAbsentCount by remember { mutableStateOf(0) }
+    var todayClassHasRecordOnlyCount by remember { mutableStateOf(0) }
+    var showClassTodayAttendanceModal by remember { mutableStateOf(false) }
     var todayClassAnomalyStudents by remember { mutableStateOf<Int?>(null) }
     var todayClassPendingCount by remember { mutableStateOf(0) }
 
@@ -168,6 +177,7 @@ fun StudentDashboardScreen(
                 leaveTypes = repo.fetchLeaveTypes().filter { it.isActive }
                 classPeriods = runCatching { repo.fetchClassPeriods() }.getOrDefault(emptyList())
                 timeSlots = runCatching { repo.fetchTimeSlots() }.getOrDefault(emptyList())
+                semesters = runCatching { repo.fetchSemesters() }.getOrDefault(emptyList())
                 stats = repo.fetchStudentStats(selectedScope)
                 val start = displayedMonth.atDay(1).format(SCDateFormatter.yyyyMMdd)
                 val end = displayedMonth.atEndOfMonth().format(SCDateFormatter.yyyyMMdd)
@@ -176,7 +186,9 @@ fun StudentDashboardScreen(
                     .filterNot { it.isNormalPresentRecord }
                 if (user.isClassAdminStudent) {
                     val todayKey = LocalDate.now().format(SCDateFormatter.yyyyMMdd)
-                    runCatching { repo.fetchAttendanceOverview(todayKey, includeEvening = true) }.getOrNull()?.let { ov ->
+                    val ov = runCatching { repo.fetchAttendanceOverview(todayKey, includeEvening = true) }.getOrNull()
+                    if (ov != null) {
+                        todayClassOverview = ov
                         val roster = ov.flatMap { it.classes }.flatMap { it.students }
                         var anomalyCount = 0
                         val pendingBatches = mutableSetOf<String>()
@@ -192,6 +204,26 @@ fun StudentDashboardScreen(
                         }
                         todayClassAnomalyStudents = anomalyCount
                         todayClassPendingCount = pendingBatches.size
+                    }
+                    val presentStudents = runCatching { repo.fetchPresentDetails("today") }.getOrNull()
+                    val resolvedPresentList = when {
+                        !presentStudents.isNullOrEmpty() -> presentStudents
+                        !ov.isNullOrEmpty() -> PresentDetailLocalBuilder.buildTodayStudentsFromOverview(
+                            overview = ov,
+                            dateKey = todayKey,
+                            classPeriods = classPeriods.filter { it.isActive && !it.isEveningStudy },
+                            timeSlots = timeSlots,
+                            leaveTypes = leaveTypes
+                        )
+                        else -> emptyList()
+                    }
+                    if (resolvedPresentList.isNotEmpty()) {
+                        val total = resolvedPresentList.size
+                        val pres = resolvedPresentList.count { it.isPresent }
+                        todayClassTotalCount = total
+                        todayClassPresentCount = pres
+                        todayClassAbsentCount = total - pres
+                        todayClassHasRecordOnlyCount = resolvedPresentList.count { it.hasNonAbsentRecordsEffective }
                     }
                 }
             }.onFailure { error = it.localizedMessage ?: "加载失败" }
@@ -257,6 +289,69 @@ fun StudentDashboardScreen(
                             Text(subtitleText, color = Color.White.copy(alpha = 0.88f), style = MaterialTheme.typography.bodySmall)
                         }
                         Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = Color.White)
+                    }
+                }
+
+                // 本班今日出勤卡片（与班主任端一致：点击打开出勤 / 缺勤 / 有记录详细明细弹窗）
+                SCCard(onClick = { showClassTodayAttendanceModal = true }) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0xFF16A34A).copy(alpha = 0.14f),
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = Color(0xFF16A34A), modifier = Modifier.size(24.dp))
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("本班今日出勤", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                if (todayClassAbsentCount > 0) {
+                                    Surface(shape = RoundedCornerShape(999.dp), color = Color(0xFFDC2626).copy(alpha = 0.13f)) {
+                                        Text(
+                                            "缺勤 $todayClassAbsentCount",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFFDC2626),
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                if (todayClassHasRecordOnlyCount > 0) {
+                                    Surface(shape = RoundedCornerShape(999.dp), color = Color(0xFFEA580C).copy(alpha = 0.13f)) {
+                                        Text(
+                                            "有记录 $todayClassHasRecordOnlyCount",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFFEA580C),
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                when {
+                                    todayClassPresentCount == null || todayClassTotalCount <= 0 -> "查看出勤、缺勤及有记录详细情况 · 点看明细"
+                                    todayClassAbsentCount == 0 && todayClassHasRecordOnlyCount == 0 -> "今日全班正常出勤 · 点看明细"
+                                    else -> "出勤人数/总人数 · 点看缺勤与有记录详情"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (todayClassPresentCount != null && todayClassTotalCount > 0) {
+                            Text(
+                                "${todayClassPresentCount}/${todayClassTotalCount}",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF16A34A)
+                            )
+                        }
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
 
@@ -427,6 +522,20 @@ fun StudentDashboardScreen(
             scopeKey = selectedScope,
             statusKey = statusKey,
             onDismiss = { detailSheet = null }
+        )
+    }
+
+    if (showClassTodayAttendanceModal) {
+        TeacherStatDetailModal(
+            target = StatDetailTarget("本班今日出勤明细", null, "present", null),
+            scopeKey = "today",
+            semesterId = semesters.firstOrNull { it.isCurrent }?.id ?: semesters.firstOrNull()?.id,
+            semesters = semesters,
+            classPeriods = classPeriods,
+            timeSlots = timeSlots,
+            leaveTypes = leaveTypes,
+            initialOverview = todayClassOverview.takeIf { it.isNotEmpty() },
+            onDismiss = { showClassTodayAttendanceModal = false }
         )
     }
 }
@@ -1336,6 +1445,13 @@ fun ClassAttendanceAdminScreen(user: User, onBack: () -> Unit) {
     var showDatePicker by remember { mutableStateOf(false) }
 
     var students by remember { mutableStateOf<List<OverviewStudent>>(emptyList()) }
+    var overviewDepartments by remember { mutableStateOf<List<OverviewDepartment>>(emptyList()) }
+    var semesters by remember { mutableStateOf<List<Semester>>(emptyList()) }
+    var todayPresentCount by remember { mutableStateOf<Int?>(null) }
+    var todayTotalCount by remember { mutableStateOf(0) }
+    var todayAbsentCount by remember { mutableStateOf(0) }
+    var todayHasRecordOnlyCount by remember { mutableStateOf(0) }
+    var showTodayAttendanceModal by remember { mutableStateOf(false) }
     var calendarDayRecords by remember { mutableStateOf<List<CalendarSummaryRecord>>(emptyList()) }
     var hasCalendarSummaryData by remember { mutableStateOf(false) }
     var leaveTypes by remember { mutableStateOf<List<LeaveType>>(emptyList()) }
@@ -1581,14 +1697,39 @@ fun ClassAttendanceAdminScreen(user: User, onBack: () -> Unit) {
             error = null
             val dk = selectedDateKey
             val mk = selectedMonthKey
+            val isTodaySelected = selectedDate == today
             val ovRes = runCatching { repo.fetchAttendanceOverview(dk, includeEvening = true) }.getOrNull()
             val sumRes = runCatching { repo.fetchCalendarSummary(mk) }.getOrNull()
 
             if (ovRes != null) {
+                overviewDepartments = ovRes
                 students = ovRes.flatMap { it.classes }.flatMap { it.students }
                     .sortedBy { it.studentNo.orEmpty() }
             } else if (sumRes == null) {
                 error = "加载本班考勤数据失败，请刷新重试"
+            }
+
+            if (isTodaySelected) {
+                val presentList = runCatching { repo.fetchPresentDetails("today") }.getOrNull()
+                val resolved = when {
+                    !presentList.isNullOrEmpty() -> presentList
+                    !ovRes.isNullOrEmpty() -> PresentDetailLocalBuilder.buildTodayStudentsFromOverview(
+                        overview = ovRes,
+                        dateKey = dk,
+                        classPeriods = regularPeriods,
+                        timeSlots = timeSlots,
+                        leaveTypes = leaveTypes
+                    )
+                    else -> emptyList()
+                }
+                if (resolved.isNotEmpty()) {
+                    val total = resolved.size
+                    val pres = resolved.count { it.isPresent }
+                    todayTotalCount = total
+                    todayPresentCount = pres
+                    todayAbsentCount = total - pres
+                    todayHasRecordOnlyCount = resolved.count { it.hasNonAbsentRecordsEffective }
+                }
             }
 
             if (sumRes != null) {
@@ -1606,6 +1747,7 @@ fun ClassAttendanceAdminScreen(user: User, onBack: () -> Unit) {
         leaveTypes = runCatching { repo.fetchLeaveTypes() }.getOrDefault(emptyList())
         classPeriods = runCatching { repo.fetchClassPeriods() }.getOrDefault(emptyList())
         timeSlots = runCatching { repo.fetchTimeSlots() }.getOrDefault(emptyList())
+        semesters = runCatching { repo.fetchSemesters() }.getOrDefault(emptyList())
     }
     LaunchedEffect(selectedDateKey) {
         selectedTypeFilter = null
@@ -1707,6 +1849,70 @@ fun ClassAttendanceAdminScreen(user: User, onBack: () -> Unit) {
             error?.let { ErrorBanner(message = it, onRetry = { loadData() }) }
 
             if (activeTab == "summary") {
+                if (selectedDate == today) {
+                    SCCard(onClick = { showTodayAttendanceModal = true }) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(11.dp),
+                                color = Color(0xFF16A34A).copy(alpha = 0.14f),
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = Color(0xFF16A34A), modifier = Modifier.size(22.dp))
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("今日出勤", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    if (todayAbsentCount > 0) {
+                                        Surface(shape = RoundedCornerShape(999.dp), color = Color(0xFFDC2626).copy(alpha = 0.13f)) {
+                                            Text(
+                                                "缺勤 $todayAbsentCount",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = Color(0xFFDC2626),
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    if (todayHasRecordOnlyCount > 0) {
+                                        Surface(shape = RoundedCornerShape(999.dp), color = Color(0xFFEA580C).copy(alpha = 0.13f)) {
+                                            Text(
+                                                "有记录 $todayHasRecordOnlyCount",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = Color(0xFFEA580C),
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    if (todayAbsentCount == 0 && todayHasRecordOnlyCount == 0) {
+                                        "今日全班正常出勤 · 点看明细"
+                                    } else {
+                                        "出勤人数/总人数 · 点看缺勤与有记录详情"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (todayPresentCount != null && todayTotalCount > 0) {
+                                Text(
+                                    "${todayPresentCount}/${todayTotalCount}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF16A34A)
+                                )
+                            }
+                            Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+
                 // 概览统计卡
                 SCCard {
                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -2135,6 +2341,20 @@ fun ClassAttendanceAdminScreen(user: User, onBack: () -> Unit) {
     }
 
     previewImage?.let { FullScreenImageDialog(pathOrUrl = it, onDismiss = { previewImage = null }) }
+
+    if (showTodayAttendanceModal) {
+        TeacherStatDetailModal(
+            target = StatDetailTarget("本班今日出勤明细", null, "present", null),
+            scopeKey = "today",
+            semesterId = semesters.firstOrNull { it.isCurrent }?.id ?: semesters.firstOrNull()?.id,
+            semesters = semesters,
+            classPeriods = classPeriods,
+            timeSlots = timeSlots,
+            leaveTypes = leaveTypes,
+            initialOverview = if (selectedDate == today) overviewDepartments.takeIf { it.isNotEmpty() } else null,
+            onDismiss = { showTodayAttendanceModal = false }
+        )
+    }
 }
 
 @Composable

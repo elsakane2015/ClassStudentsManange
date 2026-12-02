@@ -868,6 +868,71 @@ struct AttendanceOverviewDepartment: Decodable, Identifiable, Hashable {
     }
 }
 
+struct PresentDetailRecordItem: Decodable, Identifiable, Hashable {
+    var id: String { "\(date ?? "")|\(label)|\(note ?? "")" }
+    let date: String?
+    let typeName: String?
+    let periodText: String?
+    let label: String
+    let color: String?
+    let status: String?
+    let approvalStatus: String?
+    let note: String?
+    let countsAsAbsence: FlexibleBool?
+
+    enum CodingKeys: String, CodingKey {
+        case date, label, color, status, note
+        case typeName = "type_name"
+        case periodText = "period_text"
+        case approvalStatus = "approval_status"
+        case countsAsAbsence = "counts_as_absence"
+    }
+
+    init(
+        date: String? = nil,
+        typeName: String? = nil,
+        periodText: String? = nil,
+        label: String,
+        color: String? = nil,
+        status: String? = nil,
+        approvalStatus: String? = nil,
+        note: String? = nil,
+        countsAsAbsence: FlexibleBool? = nil
+    ) {
+        self.date = date
+        self.typeName = typeName
+        self.periodText = periodText
+        self.label = label
+        self.color = color
+        self.status = status
+        self.approvalStatus = approvalStatus
+        self.note = note
+        self.countsAsAbsence = countsAsAbsence
+    }
+
+    var resolvedColorKey: String {
+        if let c = color?.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+            return c
+        }
+        if approvalStatus == "pending" { return "orange" }
+        let name = typeName ?? label
+        if status == "absent" || name.contains("旷课") || name.contains("缺勤") { return "red" }
+        if status == "late" || name.contains("迟到") { return "orange" }
+        if status == "early_leave" || name.contains("早退") { return "orange" }
+        if name.contains("病假") { return "purple" }
+        if name.contains("生理") { return "pink" }
+        return "blue"
+    }
+
+    func displayText(scope: String) -> String {
+        if scope == "today" { return label }
+        let cleanDate = SCDateFormatter.normalizeDateKey(date)
+        guard cleanDate.count >= 10 else { return label }
+        let md = String(cleanDate.dropFirst(5))
+        return "\(md) \(label)"
+    }
+}
+
 struct PresentDetailStudent: Decodable, Identifiable {
     let id: Int
     let studentNo: String?
@@ -875,10 +940,15 @@ struct PresentDetailStudent: Decodable, Identifiable {
     let className: String?
     let departmentName: String?
     let presentDays: FlexibleInt?
+    let absentDays: FlexibleInt?
     let totalDays: FlexibleInt?
     let attendanceRate: FlexibleDouble?
     let isPresent: FlexibleBool?
     let hasRecords: FlexibleBool?
+    let hasNonAbsentRecords: FlexibleBool?
+    let recordCount: FlexibleInt?
+    let detailSummary: String?
+    let recordItems: [PresentDetailRecordItem]?
 
     enum CodingKeys: String, CodingKey {
         case id, name
@@ -886,20 +956,316 @@ struct PresentDetailStudent: Decodable, Identifiable {
         case className = "class_name"
         case departmentName = "department_name"
         case presentDays = "present_days"
+        case absentDays = "absent_days"
         case totalDays = "total_days"
         case attendanceRate = "attendance_rate"
         case isPresent = "is_present"
         case hasRecords = "has_records"
+        case hasNonAbsentRecords = "has_non_absent_records"
+        case recordCount = "record_count"
+        case detailSummary = "detail_summary"
+        case recordItems = "record_items"
+    }
+
+    init(
+        id: Int,
+        studentNo: String?,
+        name: String,
+        className: String?,
+        departmentName: String?,
+        presentDays: FlexibleInt?,
+        absentDays: FlexibleInt? = nil,
+        totalDays: FlexibleInt?,
+        attendanceRate: FlexibleDouble?,
+        isPresent: FlexibleBool?,
+        hasRecords: FlexibleBool?,
+        hasNonAbsentRecords: FlexibleBool? = nil,
+        recordCount: FlexibleInt? = nil,
+        detailSummary: String? = nil,
+        recordItems: [PresentDetailRecordItem]? = nil
+    ) {
+        self.id = id
+        self.studentNo = studentNo
+        self.name = name
+        self.className = className
+        self.departmentName = departmentName
+        self.presentDays = presentDays
+        self.absentDays = absentDays
+        self.totalDays = totalDays
+        self.attendanceRate = attendanceRate
+        self.isPresent = isPresent
+        self.hasRecords = hasRecords
+        self.hasNonAbsentRecords = hasNonAbsentRecords
+        self.recordCount = recordCount
+        self.detailSummary = detailSummary
+        self.recordItems = recordItems
+    }
+
+    func withDetail(
+        isPresent: Bool? = nil,
+        hasRecords: Bool? = nil,
+        detailSummary: String?,
+        recordItems: [PresentDetailRecordItem]?
+    ) -> PresentDetailStudent {
+        let resolvedPresent = isPresent ?? (self.isPresent?.value ?? ((attendanceRate?.value ?? 100) >= 100))
+        let resolvedHasRecords = hasRecords ?? ((self.hasRecords?.value == true) || !(recordItems ?? []).isEmpty || !(detailSummary ?? "").isEmpty)
+        return PresentDetailStudent(
+            id: id,
+            studentNo: studentNo,
+            name: name,
+            className: className,
+            departmentName: departmentName,
+            presentDays: presentDays,
+            absentDays: absentDays,
+            totalDays: totalDays,
+            attendanceRate: attendanceRate,
+            isPresent: FlexibleBool(resolvedPresent),
+            hasRecords: FlexibleBool(resolvedHasRecords),
+            hasNonAbsentRecords: FlexibleBool(resolvedPresent && resolvedHasRecords),
+            recordCount: FlexibleInt(recordItems?.count ?? self.recordCount?.value ?? 0),
+            detailSummary: detailSummary,
+            recordItems: recordItems
+        )
     }
 }
 
 struct PresentDetailsResponse: Decodable {
     let students: [PresentDetailStudent]
     let totalDays: FlexibleInt?
+    let absentThreshold: FlexibleInt?
 
     enum CodingKeys: String, CodingKey {
         case students
         case totalDays = "total_days"
+        case absentThreshold = "absent_threshold"
+    }
+}
+
+/// 班主任与班级考勤员共享的出勤明细本地聚合器（用于在老后端未返回 record_items 或返回 403 时，基于今日 overview 精确构建缺勤/有记录详细内容）
+enum PresentDetailLocalBuilder {
+    static func buildRecordItems(
+        from records: [AttendanceRecord],
+        dateKey: String,
+        classPeriods: [ClassPeriod],
+        timeSlots: [TimeSlot],
+        leaveTypes: [LeaveType]
+    ) -> [PresentDetailRecordItem] {
+        let regularPeriods = classPeriods.filter { $0.isActiveFlag && !$0.isEveningStudy }
+        let usablePeriods = regularPeriods.isEmpty ? classPeriods : regularPeriods
+        let leaveTypeById = Dictionary(uniqueKeysWithValues: leaveTypes.map { ($0.id, $0) })
+
+        let dailyValid = records.filter { rec in
+            (rec.scene ?? "regular") != "evening_study"
+                && !rec.isNormalPresentRecord
+                && rec.status != "present"
+                && rec.approvalStatus != "rejected"
+        }
+        guard !dailyValid.isEmpty else { return [] }
+
+        let groups = DayRecordGroup.build(
+            from: dailyValid,
+            classPeriods: usablePeriods,
+            timeSlots: timeSlots,
+            groupByDate: false
+        )
+
+        return groups.map { group in
+            let primary = group.primary
+            let matchedType = primary.leaveType ?? primary.leaveTypeId.flatMap { leaveTypeById[$0] }
+            let rawTypeName = matchedType?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let typeName: String = {
+                if !rawTypeName.isEmpty { return rawTypeName }
+                switch primary.status {
+                case "absent": return "旷课"
+                case "late": return "迟到"
+                case "early_leave": return "早退"
+                case "leave", "excused": return "请假"
+                default: return primary.titleText
+                }
+            }()
+
+            let periodText: String = {
+                if !group.periodIds.isEmpty {
+                    let orderedNames = usablePeriods.filter { group.periodIds.contains($0.id) }.map(\.name)
+                    let merged = PeriodFormatter.mergePeriodNames(
+                        orderedNames.isEmpty ? group.periodIds.map { "第\($0)节" } : orderedNames,
+                        separator: "、"
+                    )
+                    if !merged.isEmpty {
+                        return group.periodIds.count > 1 ? "\(merged)（\(group.periodIds.count)节）" : merged
+                    }
+                }
+                let raw = group.periodDetailText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !raw.isEmpty {
+                    let compacted = PeriodFormatter.compactCalendarOption(raw).option
+                    return compacted.isEmpty ? raw : compacted
+                }
+                return "全天"
+            }()
+
+            let isPending = (primary.isSelfApplied?.value == true) && primary.approvalStatus == "pending"
+            let label = "\(isPending ? "待审·" : "")\(typeName)（\(periodText)）"
+
+            let colorKey: String = {
+                if let c = matchedType?.resolvedColorKey, !c.isEmpty { return c }
+                return primary.badgeColorKey
+            }()
+
+            let countsAsAbsence = ["absent", "leave", "excused"].contains(primary.status)
+                && (matchedType?.countsAsAbsence?.value ?? true)
+
+            let cleanNote: String? = {
+                guard let r = group.remark?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !r.isEmpty, r != periodText, r != typeName else { return nil }
+                return r
+            }()
+
+            return PresentDetailRecordItem(
+                date: dateKey,
+                typeName: typeName,
+                periodText: periodText,
+                label: label,
+                color: colorKey,
+                status: primary.status,
+                approvalStatus: primary.approvalStatus,
+                note: cleanNote,
+                countsAsAbsence: FlexibleBool(countsAsAbsence)
+            )
+        }
+    }
+
+    static func evaluateIsAbsentToday(
+        records: [AttendanceRecord],
+        leaveTypes: [LeaveType],
+        absentThreshold: Int = 6
+    ) -> Bool {
+        let leaveTypeById = Dictionary(uniqueKeysWithValues: leaveTypes.map { ($0.id, $0) })
+        let fullDayOptions: Set<String> = ["full_day", "all_day", "morning_half", "afternoon_half"]
+
+        var countablePeriodCount = 0
+        for rec in records {
+            guard (rec.scene ?? "regular") != "evening_study",
+                  rec.approvalStatus != "rejected",
+                  ["absent", "leave", "excused"].contains(rec.status) else {
+                continue
+            }
+            let matchedType = rec.leaveType ?? rec.leaveTypeId.flatMap { leaveTypeById[$0] }
+            if matchedType?.countsAsAbsence?.value == false {
+                continue
+            }
+
+            if rec.periodId != nil {
+                countablePeriodCount += 1
+            } else {
+                let pIds = rec.details?.value?.periodIds ?? []
+                let opt = rec.details?.value?.option ?? ""
+                let isFullDay = fullDayOptions.contains(opt)
+                if !pIds.isEmpty && !isFullDay {
+                    countablePeriodCount += pIds.count
+                } else {
+                    return true
+                }
+            }
+        }
+        return countablePeriodCount >= max(1, absentThreshold)
+    }
+
+    /// 当老后端 /attendance/details 返回的学生未携带 record_items / detail_summary 时，用今日 overview 补全详细内容
+    static func enrichTodayStudents(
+        _ students: [PresentDetailStudent],
+        withOverview departments: [AttendanceOverviewDepartment],
+        dateKey: String,
+        classPeriods: [ClassPeriod],
+        timeSlots: [TimeSlot],
+        leaveTypes: [LeaveType]
+    ) -> [PresentDetailStudent] {
+        var recordsByStudentId: [Int: [AttendanceRecord]] = [:]
+        for dept in departments {
+            for cls in dept.classes ?? [] {
+                for st in cls.students ?? [] {
+                    recordsByStudentId[st.id] = st.attendance ?? []
+                }
+            }
+        }
+
+        return students.map { s in
+            if let existing = s.recordItems, !existing.isEmpty {
+                return s
+            }
+            if let summary = s.detailSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+                return s
+            }
+            guard let rawRecs = recordsByStudentId[s.id], !rawRecs.isEmpty else {
+                return s
+            }
+            let items = buildRecordItems(
+                from: rawRecs,
+                dateKey: dateKey,
+                classPeriods: classPeriods,
+                timeSlots: timeSlots,
+                leaveTypes: leaveTypes
+            )
+            guard !items.isEmpty else { return s }
+            let summary = items.map(\.label).joined(separator: " · ")
+            return s.withDetail(
+                hasRecords: true,
+                detailSummary: summary,
+                recordItems: items
+            )
+        }
+    }
+
+    /// 当班级考勤员访问老后端 /attendance/details 返回 403 时，完全基于今日 overview 构建本班今日出勤明细
+    static func buildTodayStudentsFromOverview(
+        _ departments: [AttendanceOverviewDepartment],
+        dateKey: String,
+        classPeriods: [ClassPeriod],
+        timeSlots: [TimeSlot],
+        leaveTypes: [LeaveType],
+        absentThreshold: Int = 6
+    ) -> [PresentDetailStudent] {
+        var result: [PresentDetailStudent] = []
+        for dept in departments {
+            for cls in dept.classes ?? [] {
+                for st in cls.students ?? [] {
+                    let rawRecs = st.attendance ?? []
+                    let items = buildRecordItems(
+                        from: rawRecs,
+                        dateKey: dateKey,
+                        classPeriods: classPeriods,
+                        timeSlots: timeSlots,
+                        leaveTypes: leaveTypes
+                    )
+                    let isAbsent = evaluateIsAbsentToday(
+                        records: rawRecs,
+                        leaveTypes: leaveTypes,
+                        absentThreshold: absentThreshold
+                    )
+                    let isPresent = !isAbsent
+                    let hasRecords = !items.isEmpty
+                    let summary = items.map(\.label).joined(separator: " · ")
+
+                    result.append(PresentDetailStudent(
+                        id: st.id,
+                        studentNo: st.studentNo,
+                        name: st.displayName,
+                        className: cls.name,
+                        departmentName: dept.name,
+                        presentDays: FlexibleInt(isPresent ? 1 : 0),
+                        absentDays: FlexibleInt(isAbsent ? 1 : 0),
+                        totalDays: FlexibleInt(1),
+                        attendanceRate: FlexibleDouble(isPresent ? 100.0 : 0.0),
+                        isPresent: FlexibleBool(isPresent),
+                        hasRecords: FlexibleBool(hasRecords),
+                        hasNonAbsentRecords: FlexibleBool(isPresent && hasRecords),
+                        recordCount: FlexibleInt(items.count),
+                        detailSummary: summary,
+                        recordItems: items
+                    ))
+                }
+            }
+        }
+        return result.sorted { ($0.studentNo ?? "") < ($1.studentNo ?? "") }
     }
 }
 
