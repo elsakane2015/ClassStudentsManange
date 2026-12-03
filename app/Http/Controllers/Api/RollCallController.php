@@ -176,6 +176,54 @@ class RollCallController extends Controller
     }
 
     /**
+     * 判断学生是否有权发起该类型的点名：
+     * 1) 激活的班级点名员（RollCallAdmin）可发起班主任授权白名单内的固定活动；
+     * 2) 本班班级考勤员（is_class_admin）可额外发起本班单次课程点名（is_active = false）；
+     *    普通点名员（非班级考勤员）严禁发起单次课程点名。
+     */
+    public static function canStudentStartRollCall($user, RollCallType $type, ?RollCallAdmin $admin): bool
+    {
+        if (!$user || $user->role !== 'student' || !$user->student) {
+            return false;
+        }
+        $isClassAdminForClass = (bool) $user->student->is_class_admin
+            && (int) ($user->student->class_id ?? 0) === (int) $type->class_id;
+
+        // 单次课程点名（is_active = false）：仅允许本班班级考勤员发起
+        if (!$type->is_active) {
+            return $isClassAdminForClass;
+        }
+
+        // 固定点名类型（is_active = true）：必须位于激活点名员的授权白名单内
+        if ($admin && (bool) $admin->is_active) {
+            $authorizedIds = array_map('intval', $admin->roll_call_type_ids ?? []);
+            return in_array((int) $type->id, $authorizedIds, true);
+        }
+        return false;
+    }
+
+    /**
+     * 判断学生是否有权管理（取消/恢复/删除/完成后修改非请假状态）自己发起的本班单次课程点名
+     */
+    public static function canStudentManageOwnCourseRollCall($user, RollCall $rollCall, ?RollCallType $type = null): bool
+    {
+        if (!$user || $user->role !== 'student' || !$user->student) {
+            return false;
+        }
+        if (!(bool) $user->student->is_class_admin) {
+            return false;
+        }
+        if ((int) ($user->student->class_id ?? 0) !== (int) $rollCall->class_id) {
+            return false;
+        }
+        if ((int) $rollCall->created_by !== (int) $user->id) {
+            return false;
+        }
+        $resolvedType = $type ?? ($rollCall->relationLoaded('rollCallType') ? $rollCall->rollCallType : $rollCall->rollCallType()->first());
+        return $resolvedType !== null && !$resolvedType->is_active;
+    }
+
+    /**
      * Create a new roll call
      */
     public function store(Request $request)
@@ -236,12 +284,12 @@ class RollCallController extends Controller
             }
             
         } elseif ($user->role === 'student' && $user->student) {
-            // Student roll call admin
+            // Student roll call admin (fixed authorized types) or class attendance admin (one-off course roll call)
             $admin = RollCallAdmin::where('student_id', $user->student->id)
                 ->where('is_active', true)
                 ->first();
-            
-            if (!$admin || !in_array($type->id, $admin->roll_call_type_ids ?? [])) {
+
+            if (!self::canStudentStartRollCall($user, $type, $admin)) {
                 return response()->json(['error' => 'You are not authorized for this roll call type'], 403);
             }
             $classIds = [$type->class_id];
@@ -349,7 +397,7 @@ class RollCallController extends Controller
                 return response()->json(['error' => 'Unauthorized'], 403);
             }
         } elseif ($user->role === 'student') {
-            if ($rollCall->created_by !== $user->id) {
+            if ((int) $rollCall->created_by !== (int) $user->id) {
                 return response()->json(['error' => 'Unauthorized'], 403);
             }
         }
@@ -414,14 +462,18 @@ class RollCallController extends Controller
         } elseif (in_array($user->role, ['admin', 'system_admin'])) {
             $canModifyRecords = true;
         } elseif ($user->role === 'student' && $user->student) {
-            $admin = RollCallAdmin::where('student_id', $user->student->id)
-                ->where('class_id', $rollCall->class_id)
-                ->where('is_active', true)
-                ->first();
-            
-            if ($admin && $admin->can_modify_records) {
-                if (in_array($rollCall->roll_call_type_id, $admin->roll_call_type_ids ?? [])) {
-                    $canModifyRecords = true;
+            if (self::canStudentManageOwnCourseRollCall($user, $rollCall, $rollCall->rollCallType)) {
+                $canModifyRecords = true;
+            } else {
+                $admin = RollCallAdmin::where('student_id', $user->student->id)
+                    ->where('class_id', $rollCall->class_id)
+                    ->where('is_active', true)
+                    ->first();
+                
+                if ($admin && $admin->can_modify_records) {
+                    if (in_array((int) $rollCall->roll_call_type_id, array_map('intval', $admin->roll_call_type_ids ?? []), true)) {
+                        $canModifyRecords = true;
+                    }
                 }
             }
         }
@@ -450,7 +502,7 @@ class RollCallController extends Controller
                 return response()->json(['error' => 'Unauthorized'], 403);
             }
         } elseif ($user->role === 'student') {
-            if ($rollCall->created_by !== $user->id) {
+            if ((int) $rollCall->created_by !== (int) $user->id) {
                 return response()->json(['error' => 'Unauthorized'], 403);
             }
         }
@@ -502,7 +554,7 @@ class RollCallController extends Controller
                 return response()->json(['error' => 'Unauthorized'], 403);
             }
         } elseif ($user->role === 'student') {
-            if ($rollCall->created_by !== $user->id) {
+            if ((int) $rollCall->created_by !== (int) $user->id) {
                 return response()->json(['error' => 'Unauthorized'], 403);
             }
         }
@@ -795,15 +847,19 @@ class RollCallController extends Controller
             }
         } elseif (in_array($user->role, ['admin', 'system_admin'])) {
             $canCancel = true;
-        } elseif ($user->role === 'student' && $user->student && $rollCall->created_by === $user->id) {
-            // Student can cancel their own roll call if they have modify permission
-            $admin = RollCallAdmin::where('student_id', $user->student->id)
-                ->where('class_id', $rollCall->class_id)
-                ->where('is_active', true)
-                ->first();
-            
-            if ($admin && $admin->can_modify_records) {
+        } elseif ($user->role === 'student' && $user->student && (int) $rollCall->created_by === (int) $user->id) {
+            // Student can cancel their own course roll call (class admin) or if they have modify permission
+            if (self::canStudentManageOwnCourseRollCall($user, $rollCall)) {
                 $canCancel = true;
+            } else {
+                $admin = RollCallAdmin::where('student_id', $user->student->id)
+                    ->where('class_id', $rollCall->class_id)
+                    ->where('is_active', true)
+                    ->first();
+                
+                if ($admin && $admin->can_modify_records) {
+                    $canCancel = true;
+                }
             }
         }
 
@@ -837,15 +893,19 @@ class RollCallController extends Controller
             }
         } elseif (in_array($user->role, ['admin', 'system_admin', 'department_manager', 'school_admin'])) {
             $canRestore = true;
-        } elseif ($user->role === 'student' && $user->student && $rollCall->created_by === $user->id) {
-            // Student can restore their own roll call if they have modify permission
-            $admin = RollCallAdmin::where('student_id', $user->student->id)
-                ->where('class_id', $rollCall->class_id)
-                ->where('is_active', true)
-                ->first();
-            
-            if ($admin && $admin->can_modify_records) {
+        } elseif ($user->role === 'student' && $user->student && (int) $rollCall->created_by === (int) $user->id) {
+            // Student can restore their own course roll call (class admin) or if they have modify permission
+            if (self::canStudentManageOwnCourseRollCall($user, $rollCall)) {
                 $canRestore = true;
+            } else {
+                $admin = RollCallAdmin::where('student_id', $user->student->id)
+                    ->where('class_id', $rollCall->class_id)
+                    ->where('is_active', true)
+                    ->first();
+                
+                if ($admin && $admin->can_modify_records) {
+                    $canRestore = true;
+                }
             }
         }
 
@@ -887,22 +947,27 @@ class RollCallController extends Controller
         } elseif (in_array($user->role, ['admin', 'system_admin'])) {
             $canModify = true;
         } elseif ($user->role === 'student' && $user->student) {
-            // Check if student is a roll call admin with modify permission
-            $admin = RollCallAdmin::where('student_id', $user->student->id)
-                ->where('class_id', $rollCall->class_id)
-                ->where('is_active', true)
-                ->first();
-            
-            $debugInfo['admin_found'] = $admin ? true : false;
-            $debugInfo['admin_can_modify'] = $admin?->can_modify_records;
-            $debugInfo['admin_type_ids'] = $admin?->roll_call_type_ids;
-            
-            if ($admin && $admin->can_modify_records) {
-                // Also check if admin is authorized for this roll call type
-                $typeIds = $admin->roll_call_type_ids ?? [];
-                $debugInfo['type_check'] = in_array($rollCall->roll_call_type_id, $typeIds);
-                if (in_array($rollCall->roll_call_type_id, $typeIds)) {
-                    $canModify = true;
+            if (self::canStudentManageOwnCourseRollCall($user, $rollCall)) {
+                $canModify = true;
+                $debugInfo['class_admin_course_owner'] = true;
+            } else {
+                // Check if student is a roll call admin with modify permission
+                $admin = RollCallAdmin::where('student_id', $user->student->id)
+                    ->where('class_id', $rollCall->class_id)
+                    ->where('is_active', true)
+                    ->first();
+                
+                $debugInfo['admin_found'] = $admin ? true : false;
+                $debugInfo['admin_can_modify'] = $admin?->can_modify_records;
+                $debugInfo['admin_type_ids'] = $admin?->roll_call_type_ids;
+                
+                if ($admin && $admin->can_modify_records) {
+                    // Also check if admin is authorized for this roll call type
+                    $typeIds = array_map('intval', $admin->roll_call_type_ids ?? []);
+                    $debugInfo['type_check'] = in_array((int) $rollCall->roll_call_type_id, $typeIds, true);
+                    if (in_array((int) $rollCall->roll_call_type_id, $typeIds, true)) {
+                        $canModify = true;
+                    }
                 }
             }
         }
@@ -1458,15 +1523,19 @@ class RollCallController extends Controller
             }
         } elseif (in_array($user->role, ['admin', 'system_admin'])) {
             $canDelete = true;
-        } elseif ($user->role === 'student' && $user->student && $rollCall->created_by === $user->id) {
-            // Student can delete their own roll call if they're an active roll call admin
-            $admin = RollCallAdmin::where('student_id', $user->student->id)
-                ->where('class_id', $rollCall->class_id)
-                ->where('is_active', true)
-                ->first();
-            
-            if ($admin) {
+        } elseif ($user->role === 'student' && $user->student && (int) $rollCall->created_by === (int) $user->id) {
+            if (self::canStudentManageOwnCourseRollCall($user, $rollCall)) {
                 $canDelete = true;
+            } else {
+                // Student can delete their own roll call if they're an active roll call admin
+                $admin = RollCallAdmin::where('student_id', $user->student->id)
+                    ->where('class_id', $rollCall->class_id)
+                    ->where('is_active', true)
+                    ->first();
+                
+                if ($admin) {
+                    $canDelete = true;
+                }
             }
         }
 

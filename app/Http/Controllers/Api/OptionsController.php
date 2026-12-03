@@ -78,6 +78,13 @@ class OptionsController extends Controller
             if (!$deptId) {
                 $query->whereIn('department_id', $managedDeptIds);
             }
+        } elseif ($user->role === 'student') {
+            // Student ONLY sees their own class
+            $studentClassId = $user->student?->class_id;
+            if (!$studentClassId) {
+                return response()->json([]);
+            }
+            $query->where('id', (int) $studentClassId);
         }
         // Admin sees all (filtered by inputs above)
 

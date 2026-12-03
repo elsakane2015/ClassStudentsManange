@@ -3,8 +3,12 @@
 namespace Tests\Unit;
 
 use App\Http\Controllers\Api\RollCallController;
+use App\Http\Controllers\Api\RollCallTypeController;
 use App\Models\AttendanceRecord;
+use App\Models\RollCall;
+use App\Models\RollCallAdmin;
 use App\Models\RollCallRecord;
+use App\Models\RollCallType;
 use Carbon\Carbon;
 use PHPUnit\Framework\TestCase;
 
@@ -225,5 +229,68 @@ class RollCallSyncTest extends TestCase
             'details' => [],
         ]);
         $this->assertFalse(RollCallController::shouldDeleteAttendanceOnRollCallUpdate($fullDayManual, $rollCallId, $rollCallPeriods, true));
+    }
+
+    public function test_class_admin_student_can_start_own_class_one_off_course_roll_call_but_regular_roll_call_admin_cannot(): void
+    {
+        $classAdmin = (object) [
+            'id' => 10,
+            'role' => 'student',
+            'student' => (object) ['id' => 101, 'class_id' => 5, 'is_class_admin' => true],
+        ];
+        $regularRollCallAdmin = (object) [
+            'id' => 11,
+            'role' => 'student',
+            'student' => (object) ['id' => 102, 'class_id' => 5, 'is_class_admin' => false],
+        ];
+
+        // 1. 创建单次课程点名类型权限
+        $this->assertTrue(RollCallTypeController::canStudentCreateOneOffCourseType($classAdmin, 5, false));
+        $this->assertFalse(RollCallTypeController::canStudentCreateOneOffCourseType($classAdmin, 5, true)); // 严禁新建固定类型
+        $this->assertFalse(RollCallTypeController::canStudentCreateOneOffCourseType($classAdmin, 6, false)); // 严禁跨班
+        $this->assertFalse(RollCallTypeController::canStudentCreateOneOffCourseType($regularRollCallAdmin, 5, false)); // 普通点名员禁止
+
+        $oneOffType = new RollCallType();
+        $oneOffType->setRawAttributes(['id' => 301, 'class_id' => 5, 'is_active' => false], true);
+
+        $otherClassOneOff = new RollCallType();
+        $otherClassOneOff->setRawAttributes(['id' => 302, 'class_id' => 6, 'is_active' => false], true);
+
+        $fixedAuthorizedType = new RollCallType();
+        $fixedAuthorizedType->setRawAttributes(['id' => 10, 'class_id' => 5, 'is_active' => true], true);
+
+        $fixedUnauthorizedType = new RollCallType();
+        $fixedUnauthorizedType->setRawAttributes(['id' => 11, 'class_id' => 5, 'is_active' => true], true);
+
+        $activeAdminRecord = new RollCallAdmin();
+        $activeAdminRecord->setRawAttributes([
+            'id' => 1,
+            'student_id' => 102,
+            'class_id' => 5,
+            'is_active' => true,
+            'roll_call_type_ids' => json_encode([10]),
+        ], true);
+
+        // 2. 发起点名权限
+        // 班级考勤员（即使不是点名员）：可发起本班单次课程点名，不可跨班，不可发起未授权固定活动
+        $this->assertTrue(RollCallController::canStudentStartRollCall($classAdmin, $oneOffType, null));
+        $this->assertFalse(RollCallController::canStudentStartRollCall($classAdmin, $otherClassOneOff, null));
+        $this->assertFalse(RollCallController::canStudentStartRollCall($classAdmin, $fixedUnauthorizedType, null));
+
+        // 普通点名员：仅可发起授权白名单内的固定活动，严禁发起单次课程点名
+        $this->assertTrue(RollCallController::canStudentStartRollCall($regularRollCallAdmin, $fixedAuthorizedType, $activeAdminRecord));
+        $this->assertFalse(RollCallController::canStudentStartRollCall($regularRollCallAdmin, $fixedUnauthorizedType, $activeAdminRecord));
+        $this->assertFalse(RollCallController::canStudentStartRollCall($regularRollCallAdmin, $oneOffType, $activeAdminRecord));
+
+        // 3. 班级考勤员可管理自己发起的本班单次课程点名，不可管理别人发起的或固定类型点名
+        $ownCourseRollCall = new RollCall();
+        $ownCourseRollCall->setRawAttributes(['id' => 501, 'class_id' => 5, 'created_by' => 10, 'roll_call_type_id' => 301], true);
+        $this->assertTrue(RollCallController::canStudentManageOwnCourseRollCall($classAdmin, $ownCourseRollCall, $oneOffType));
+        $this->assertFalse(RollCallController::canStudentManageOwnCourseRollCall($regularRollCallAdmin, $ownCourseRollCall, $oneOffType));
+        $this->assertFalse(RollCallController::canStudentManageOwnCourseRollCall($classAdmin, $ownCourseRollCall, $fixedAuthorizedType));
+
+        $teacherCourseRollCall = new RollCall();
+        $teacherCourseRollCall->setRawAttributes(['id' => 502, 'class_id' => 5, 'created_by' => 1, 'roll_call_type_id' => 301], true);
+        $this->assertFalse(RollCallController::canStudentManageOwnCourseRollCall($classAdmin, $teacherCourseRollCall, $oneOffType));
     }
 }

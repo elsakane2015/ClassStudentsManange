@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.AddAPhoto
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -125,7 +126,8 @@ fun StudentDashboardScreen(
     user: User,
     onOpenNotifications: () -> Unit,
     onOpenClassAttendanceAdmin: () -> Unit,
-    onOpenClassLeaveApprovals: () -> Unit = {}
+    onOpenClassLeaveApprovals: () -> Unit = {},
+    onOpenClassCourseRollCall: () -> Unit = {}
 ) {
     val repo = SmartCampusApp.container.repository
     val scope = rememberCoroutineScope()
@@ -371,6 +373,38 @@ fun StudentDashboardScreen(
                                 Text("本班请假审批", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                                 Text(
                                     "查看并审批本班同学的请假申请（含姓名与学号）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                } else {
+                    // 纯班级考勤员（未兼任点名员时底部无「点名」Tab）：提供本班课程点名直达入口
+                    SCCard(onClick = onOpenClassCourseRollCall) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                modifier = Modifier.size(44.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        Icons.Rounded.Checklist,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("本班课程点名", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "按第1、2…节发起本班单次课程点名并查看记录",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )

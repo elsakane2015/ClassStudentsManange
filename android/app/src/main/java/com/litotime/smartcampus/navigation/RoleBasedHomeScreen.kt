@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FactCheck
 import androidx.compose.material.icons.rounded.Assessment
 import androidx.compose.material.icons.rounded.CalendarMonth
@@ -21,6 +22,7 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
@@ -86,6 +88,7 @@ private sealed interface SubRoute {
     data class ParentChildPortal(val studentId: Int?) : SubRoute
     data object ClassAttendanceAdmin : SubRoute
     data object ClassLeaveApprovals : SubRoute
+    data object ClassCourseRollCall : SubRoute
     data class RollCallOperate(val rollCallId: Int) : SubRoute
     data object RollCallTypesManage : SubRoute
     data object RollCallAdmins : SubRoute
@@ -221,6 +224,30 @@ fun RoleBasedHomeScreen(user: User) {
             LeaveApprovalsScreen(openCurrentWeekTrigger = 1, onBack = { subRoute = null })
             return
         }
+        is SubRoute.ClassCourseRollCall -> {
+            Scaffold(
+                topBar = {
+                    TopAppBar(
+                        title = { Text("本班课程点名") },
+                        navigationIcon = {
+                            IconButton(onClick = { subRoute = null }) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
+                            }
+                        }
+                    )
+                }
+            ) { inner ->
+                Box(modifier = Modifier.fillMaxSize().padding(inner)) {
+                    RollCallHubContent(
+                        user = user,
+                        onOpenRollCall = { subRoute = SubRoute.RollCallOperate(it) },
+                        onOpenTypesManage = {},
+                        onOpenAdmins = {}
+                    )
+                }
+            }
+            return
+        }
         is SubRoute.RollCallOperate -> {
             RollCallOperationScreen(rollCallId = currentSub.rollCallId, onBack = { subRoute = null })
             return
@@ -295,7 +322,8 @@ fun RoleBasedHomeScreen(user: User) {
                     user = user,
                     onOpenNotifications = { subRoute = SubRoute.Notifications },
                     onOpenClassAttendanceAdmin = { subRoute = SubRoute.ClassAttendanceAdmin },
-                    onOpenClassLeaveApprovals = { subRoute = SubRoute.ClassLeaveApprovals }
+                    onOpenClassLeaveApprovals = { subRoute = SubRoute.ClassLeaveApprovals },
+                    onOpenClassCourseRollCall = { subRoute = SubRoute.ClassCourseRollCall }
                 )
                 TabId.LEAVE_REQUEST -> LeaveRequestFormScreen(user = user)
                 TabId.LEAVE_HISTORY -> LeaveHistoryScreen(user = user)

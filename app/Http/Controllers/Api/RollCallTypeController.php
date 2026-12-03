@@ -71,6 +71,24 @@ class RollCallTypeController extends Controller
     }
 
     /**
+     * 判断学生是否有权创建本班「单次课程点名」临时类型（is_active = false）。
+     * 仅限本班班级考勤员（is_class_admin），普通点名员（is_roll_call_admin）严禁创建，且不可跨班或新建固定类型。
+     */
+    public static function canStudentCreateOneOffCourseType($user, int $classId, bool $isActive): bool
+    {
+        if (!$user || $user->role !== 'student' || !$user->student) {
+            return false;
+        }
+        if (!(bool) $user->student->is_class_admin) {
+            return false;
+        }
+        if ((int) ($user->student->class_id ?? 0) !== $classId) {
+            return false;
+        }
+        return $isActive === false;
+    }
+
+    /**
      * Create a new roll call type
      */
     public function store(Request $request)
@@ -103,6 +121,18 @@ class RollCallTypeController extends Controller
             if (!$classInDept) {
                 return response()->json(['error' => '该班级不在您管辖的系部内'], 403);
             }
+        } elseif ($user->role === 'student') {
+            $isActive = array_key_exists('is_active', $validated) ? (bool) $validated['is_active'] : true;
+            if (!self::canStudentCreateOneOffCourseType($user, (int) $validated['class_id'], $isActive)) {
+                if (!$user->student || !(bool) $user->student->is_class_admin) {
+                    return response()->json(['error' => '仅班级考勤员可发起本次课程点名，普通点名员只能点名授权的固定活动'], 403);
+                }
+                if ((int) $user->student->class_id !== (int) $validated['class_id']) {
+                    return response()->json(['error' => '仅可为本班发起本次课程点名'], 403);
+                }
+                return response()->json(['error' => '班级考勤员仅可发起单次课程点名，不可新建固定点名类型'], 403);
+            }
+            $validated['is_active'] = false;
         } elseif (!in_array($user->role, ['admin', 'system_admin', 'school_admin'])) {
             return response()->json(['error' => 'Unauthorized'], 403);
         }

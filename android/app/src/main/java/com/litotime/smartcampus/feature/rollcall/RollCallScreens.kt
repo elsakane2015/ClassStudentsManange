@@ -150,10 +150,11 @@ fun RollCallHubContent(
         }
 
         item {
+            val canStartOneOffCourseRollCall = user.isTeacherOrAdmin || user.isClassAdminStudent
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.fillMaxWidth().clickable(enabled = user.isTeacherOrAdmin || types.isNotEmpty()) { showStartDialog = true }
+                modifier = Modifier.fillMaxWidth().clickable(enabled = canStartOneOffCourseRollCall || types.isNotEmpty()) { showStartDialog = true }
             ) {
                 Row(
                     modifier = Modifier.padding(16.dp),
@@ -164,9 +165,9 @@ fun RollCallHubContent(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("发起新点名", color = Color.White, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         Text(
-                            if (user.isTeacherOrAdmin) "支持选择已有类型或按第1、2…节新建课程点名"
+                            if (canStartOneOffCourseRollCall) "支持选择已有类型或按第1、2…节发起本次课程点名"
                             else if (types.isEmpty()) "请先由班主任配置点名类型"
-                            else "选择点名类型立即开始走动点名（支持离线防丢）",
+                            else "选择授权的点名类型立即开始走动点名（支持离线防丢）",
                             color = Color.White.copy(alpha = 0.85f),
                             style = MaterialTheme.typography.bodySmall
                         )
@@ -314,7 +315,8 @@ private fun StartRollCallDialog(
 ) {
     val repo = SmartCampusApp.container.repository
     val scope = rememberCoroutineScope()
-    var mode by remember { mutableStateOf(if (types.isEmpty() && user.isTeacherOrAdmin) 1 else 0) } // 0 = 已有类型, 1 = 新建课程点名
+    val canCreateCourseRollCall = user.isTeacherOrAdmin || user.isClassAdminStudent
+    var mode by remember { mutableStateOf(if (types.isEmpty() && canCreateCourseRollCall) 1 else 0) } // 0 = 已有类型, 1 = 本次课程点名
     var selectedTypeId by remember { mutableStateOf(types.firstOrNull()?.id ?: 0) }
     var notes by remember { mutableStateOf("") }
     var menuOpen by remember { mutableStateOf(false) }
@@ -333,10 +335,19 @@ private fun StartRollCallDialog(
     var creating by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(user.isTeacherOrAdmin) {
-        if (user.isTeacherOrAdmin) {
-            classes = runCatching { repo.fetchClasses() }.getOrDefault(emptyList())
-            if (selectedClassId == 0) selectedClassId = classes.firstOrNull()?.id ?: 0
+    LaunchedEffect(canCreateCourseRollCall) {
+        if (canCreateCourseRollCall) {
+            val fetchedClasses = runCatching { repo.fetchClasses() }.getOrDefault(emptyList())
+            val myClassId = user.student?.classId
+            if (user.isClassAdminStudent && myClassId != null && myClassId > 0) {
+                val matched = fetchedClasses.firstOrNull { it.id == myClassId }
+                val fallbackName = types.firstOrNull { it.classId == myClassId }?.className ?: "本班"
+                classes = listOf(matched ?: ClassOptionItem(id = myClassId, name = fallbackName))
+                selectedClassId = myClassId
+            } else {
+                classes = fetchedClasses
+                if (selectedClassId == 0) selectedClassId = fetchedClasses.firstOrNull()?.id ?: 0
+            }
             if (periods.isEmpty()) {
                 periods = runCatching { repo.fetchClassPeriods().filter { !it.isEveningStudy && it.isActive } }.getOrDefault(emptyList())
             }
@@ -373,7 +384,7 @@ private fun StartRollCallDialog(
             ) {
                 error?.let { Text(it, color = Color(0xFFDC2626), style = MaterialTheme.typography.bodySmall) }
 
-                if (user.isTeacherOrAdmin) {
+                if (canCreateCourseRollCall) {
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         listOf("已有类型", "本次课程点名").forEachIndexed { idx, label ->
                             SegmentedButton(

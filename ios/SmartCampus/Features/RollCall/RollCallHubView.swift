@@ -25,6 +25,10 @@ struct RollCallHubContentView: View {
     @State private var showStartSheet = false
     @State private var activeRollCallToNavigate: RollCall?
 
+    private var canStartOneOffCourseRollCall: Bool {
+        user.isTeacherOrAdmin || user.isClassAdminStudent
+    }
+
     private let scopes: [(key: String, label: String)] = [
         ("today", "今日"),
         ("week", "本周"),
@@ -55,9 +59,9 @@ struct RollCallHubContentView: View {
                             Text("发起新点名")
                                 .font(.headline)
                                 .foregroundStyle(.white)
-                            Text(user.isTeacherOrAdmin
-                                ? "支持选择已有类型或按第1、2…节新建课程点名"
-                                : "选择点名类型立即开始走动点名（支持离线防丢）")
+                            Text(canStartOneOffCourseRollCall
+                                ? "支持选择已有类型或按第1、2…节发起本次课程点名"
+                                : "选择授权的点名类型立即开始走动点名（支持离线防丢）")
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.85))
                         }
@@ -68,7 +72,7 @@ struct RollCallHubContentView: View {
                     .padding(.vertical, 6)
                 }
                 .listRowBackground(SCTheme.primary)
-                .disabled(!user.isTeacherOrAdmin && rollCallTypes.isEmpty)
+                .disabled(!canStartOneOffCourseRollCall && rollCallTypes.isEmpty)
 
                 if user.isTeacherOrAdmin {
                     NavigationLink {
@@ -337,6 +341,10 @@ private struct StartRollCallSheet: View {
         )
     }
 
+    private var canCreateCourseRollCall: Bool {
+        user.isTeacherOrAdmin || user.isClassAdminStudent
+    }
+
     private var canSubmit: Bool {
         guard !isCreating else { return false }
         if mode == .existing {
@@ -354,7 +362,7 @@ private struct StartRollCallSheet: View {
                     }
                 }
 
-                if user.isTeacherOrAdmin {
+                if canCreateCourseRollCall {
                     Section {
                         Picker("点名方式", selection: $mode) {
                             ForEach(StartMode.allCases) { m in
@@ -373,7 +381,7 @@ private struct StartRollCallSheet: View {
                                 Text("暂无已有活动类型")
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
-                                if user.isTeacherOrAdmin {
+                                if canCreateCourseRollCall {
                                     Button("切换到「本次课程点名」") {
                                         mode = .createCourse
                                     }
@@ -492,10 +500,10 @@ private struct StartRollCallSheet: View {
                 if selectedTypeId == 0, let first = types.first {
                     selectedTypeId = first.id
                 }
-                if types.isEmpty && user.isTeacherOrAdmin {
+                if types.isEmpty && canCreateCourseRollCall {
                     mode = .createCourse
                 }
-                if user.isTeacherOrAdmin {
+                if canCreateCourseRollCall {
                     await loadMeta()
                 }
             }
@@ -510,7 +518,17 @@ private struct StartRollCallSheet: View {
         async let periodReq = AttendanceRepository.fetchClassPeriods()
         async let leaveReq = AttendanceRepository.fetchLeaveTypes()
 
-        if let fetchedClasses = try? await clsReq {
+        let fetchedClasses = (try? await clsReq) ?? []
+        if user.isClassAdminStudent, let myClassId = user.student?.classId {
+            // 班级考勤员严格锁定本班，避免误选或跨班发起课程点名
+            if let matched = fetchedClasses.first(where: { $0.id == myClassId }) {
+                classes = [matched]
+            } else {
+                let fallbackName = types.first(where: { $0.classId == myClassId })?.schoolClass?.name ?? "本班"
+                classes = [ClassOptionItem(id: myClassId, name: fallbackName, enrollmentYear: nil, departmentId: nil, isGraduated: nil)]
+            }
+            selectedClassId = myClassId
+        } else if !fetchedClasses.isEmpty {
             classes = fetchedClasses
             if selectedClassId == 0, let first = fetchedClasses.first {
                 selectedClassId = first.id

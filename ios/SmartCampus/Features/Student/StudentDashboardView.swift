@@ -168,6 +168,38 @@ struct StudentDashboardView: View {
                                     .background(SCTheme.cardBackground)
                                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                                 }
+                            } else {
+                                // 纯班级考勤员（未兼任点名员时底部无「点名」Tab）：提供本班课程点名直达入口
+                                NavigationLink {
+                                    RollCallHubContentView(user: user)
+                                        .navigationTitle("本班课程点名")
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(Color.indigo.opacity(0.14))
+                                                .frame(width: 44, height: 44)
+                                            Image(systemName: "checklist")
+                                                .font(.title3)
+                                                .foregroundStyle(.indigo)
+                                        }
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("本班课程点名")
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            Text("按第1、2…节发起本班单次课程点名并查看记录")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption)
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(14)
+                                    .background(SCTheme.cardBackground)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                }
                             }
                         }
                     }
