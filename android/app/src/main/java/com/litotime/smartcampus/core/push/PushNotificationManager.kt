@@ -65,6 +65,10 @@ class PushNotificationManager(
     private val _unreadCount = MutableStateFlow(0)
     val unreadCount: StateFlow<Int> = _unreadCount.asStateFlow()
 
+    /** 全局业务数据刷新版本号：App 回前台、收到推送、未读数变化或审批操作完成后递增，驱动看板与审批页静默刷新 */
+    private val _dataRefreshVersion = MutableStateFlow(0L)
+    val dataRefreshVersion: StateFlow<Long> = _dataRefreshVersion.asStateFlow()
+
     private val _pushGatewayConfigured = MutableStateFlow(false)
     val pushGatewayConfigured: StateFlow<Boolean> = _pushGatewayConfigured.asStateFlow()
 
@@ -96,7 +100,14 @@ class PushNotificationManager(
     }
 
     fun setUnreadCount(count: Int) {
-        _unreadCount.value = count.coerceAtLeast(0)
+        val next = count.coerceAtLeast(0)
+        val changed = next != _unreadCount.value
+        _unreadCount.value = next
+        if (changed) notifyDataRefreshNeeded()
+    }
+
+    fun notifyDataRefreshNeeded() {
+        _dataRefreshVersion.value = _dataRefreshVersion.value + 1L
     }
 
     fun consumePendingDestination() {
@@ -126,6 +137,7 @@ class PushNotificationManager(
         val dest = resolved ?: PushDestination.NOTIFICATIONS
         val eventId = nextEventId++
         _pendingNavigation.value = PushNavigationEvent(id = eventId, destination = dest, studentId = studentId)
+        notifyDataRefreshNeeded()
     }
 
     fun handleIntent(intent: Intent?) {
@@ -174,6 +186,7 @@ class PushNotificationManager(
         runCatching {
             NotificationManagerCompat.from(context).notify(notificationId, notification)
         }
+        notifyDataRefreshNeeded()
     }
 
     /** 日后接入 FCM / 厂商通道获取到推送 Token 时调用此方法即可自动完成上报 */
@@ -232,7 +245,10 @@ class PushNotificationManager(
         }
         runCatching {
             val res = apiClient.requestElement("/notifications/unread-count") as? JsonObject
-            _unreadCount.value = res?.get("unread_count")?.jsonPrimitive?.intOrNull ?: 0
+            val next = (res?.get("unread_count")?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
+            val changed = next != _unreadCount.value
+            _unreadCount.value = next
+            if (changed) notifyDataRefreshNeeded()
         }
     }
 }

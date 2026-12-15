@@ -76,6 +76,8 @@ struct LeaveApprovalsView: View {
     @State private var processingActions: [Int: ApprovalProcessingAction] = [:]
     @State private var toastMessage: String? = nil
     @State private var hapticSuccess = 0
+    @State private var pushManager = PushNotificationManager.shared
+    @State private var lastAutoRefreshAt: Date = .distantPast
 
     private var activeLeaveTypes: [LeaveType] {
         let active = leaveTypes.filter(\.isActiveFlag)
@@ -335,6 +337,16 @@ struct LeaveApprovalsView: View {
                     .padding(.top, 10)
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
+            }
+            .onAppear {
+                guard hasInitialized else { return }
+                guard Date().timeIntervalSince(lastAutoRefreshAt) >= 1.5 else { return }
+                Task { await loadFirstPage(silent: true) }
+            }
+            .onChange(of: pushManager.dataRefreshVersion) { _, _ in
+                guard hasInitialized else { return }
+                guard Date().timeIntervalSince(lastAutoRefreshAt) >= 1.5 else { return }
+                Task { await loadFirstPage(silent: true) }
             }
             .task {
                 if semesters.isEmpty || leaveTypes.isEmpty {
@@ -720,10 +732,13 @@ struct LeaveApprovalsView: View {
         }
     }
 
-    private func loadFirstPage() async {
+    private func loadFirstPage(silent: Bool = false) async {
         requestGeneration += 1
         let gen = requestGeneration
-        isLoading = true
+        lastAutoRefreshAt = Date()
+        if !silent || requests.isEmpty {
+            isLoading = true
+        }
         isLoadingMore = false
         errorMessage = nil
 
@@ -796,7 +811,9 @@ struct LeaveApprovalsView: View {
             selectedLeaveTypeOverrides.removeValue(forKey: req.id)
             hapticSuccess += 1
             showToast("已批准 \(req.student?.name ?? "学生") 的请假")
-            async let refreshList: Void = loadFirstPage()
+            lastAutoRefreshAt = Date()
+            PushNotificationManager.shared.notifyDataRefreshNeeded()
+            async let refreshList: Void = loadFirstPage(silent: true)
             async let refreshBadge: Void = PushNotificationManager.shared.refreshUnreadCount()
             _ = await (refreshList, refreshBadge)
         } catch {
@@ -815,7 +832,9 @@ struct LeaveApprovalsView: View {
             selectedLeaveTypeOverrides.removeValue(forKey: req.id)
             hapticSuccess += 1
             showToast("已驳回 \(req.student?.name ?? "学生") 的请假")
-            async let refreshList: Void = loadFirstPage()
+            lastAutoRefreshAt = Date()
+            PushNotificationManager.shared.notifyDataRefreshNeeded()
+            async let refreshList: Void = loadFirstPage(silent: true)
             async let refreshBadge: Void = PushNotificationManager.shared.refreshUnreadCount()
             _ = await (refreshList, refreshBadge)
         } catch {

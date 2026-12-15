@@ -25,6 +25,10 @@ struct StudentDashboardView: View {
     @State private var showClassTodayAttendanceSheet = false
     @State private var todayClassAnomalyStudents: Int?
     @State private var todayClassPendingCount: Int = 0
+    @State private var pushManager = PushNotificationManager.shared
+    @State private var hasLoadedOnce = false
+    @State private var lastAutoRefreshAt: Date = .distantPast
+    @State private var lastKnownTodayKey: String = SCDateFormatter.todayString()
 
     struct DetailTarget: Identifiable {
         let id = UUID()
@@ -395,10 +399,20 @@ struct StudentDashboardView: View {
                     initialOverview: todayClassOverview.isEmpty ? nil : todayClassOverview
                 )
             }
-            .sheet(isPresented: $showNotifications) {
+            .sheet(isPresented: $showNotifications, onDismiss: {
+                Task { await refreshSilently(force: true) }
+            }) {
                 NavigationStack {
                     NotificationsView()
                 }
+            }
+            .onAppear {
+                guard hasLoadedOnce else { return }
+                Task { await refreshSilently() }
+            }
+            .onChange(of: pushManager.dataRefreshVersion) { _, _ in
+                guard hasLoadedOnce else { return }
+                Task { await refreshSilently() }
             }
             .task {
                 await loadAll()
@@ -478,9 +492,36 @@ struct StudentDashboardView: View {
             await loadStats()
             await loadMonthCalendar()
             await loadTodayClassOverviewSummary()
+            hasLoadedOnce = true
+            lastAutoRefreshAt = Date()
+            lastKnownTodayKey = SCDateFormatter.todayString()
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func refreshSilently(force: Bool = false) async {
+        guard !isLoading else { return }
+        if !force && Date().timeIntervalSince(lastAutoRefreshAt) < 1.5 {
+            return
+        }
+        lastAutoRefreshAt = Date()
+
+        let todayKey = SCDateFormatter.todayString()
+        if todayKey != lastKnownTodayKey {
+            if SCDateFormatter.yyyyMMdd.string(from: selectedDate) == lastKnownTodayKey {
+                let now = Date()
+                selectedDate = now
+                displayedMonth = now
+            }
+            lastKnownTodayKey = todayKey
+        }
+
+        async let s: Void = loadStats()
+        async let m: Void = loadMonthCalendar()
+        async let c: Void = loadTodayClassOverviewSummary()
+        async let u: Void = PushNotificationManager.shared.refreshUnreadCount()
+        _ = await (s, m, c, u)
     }
 
     private func loadTodayClassOverviewSummary() async {

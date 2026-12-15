@@ -41,6 +41,7 @@ struct SmartCampusApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var session = SessionManager.shared
     @State private var serverConfig = ServerConfigManager.shared
+    @State private var needsRefreshOnActive = false
 
     var body: some Scene {
         WindowGroup {
@@ -63,8 +64,15 @@ struct SmartCampusApp: App {
                 await session.bootstrap()
             }
             .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active, session.isAuthenticated {
+                if newPhase == .background {
+                    needsRefreshOnActive = true
+                } else if newPhase == .active, session.isAuthenticated {
+                    let shouldRefreshData = needsRefreshOnActive
+                    needsRefreshOnActive = false
                     Task {
+                        if shouldRefreshData {
+                            PushNotificationManager.shared.notifyDataRefreshNeeded()
+                        }
                         await PushNotificationManager.shared.syncOnForegroundIfAuthenticated()
                         await PushNotificationManager.shared.refreshUnreadCount()
                     }

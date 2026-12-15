@@ -318,7 +318,34 @@ fun TeacherDashboardScreen(
         }
     }
 
-    LaunchedEffect(Unit) { loadAll() }
+    val dataRefreshVersion by SmartCampusApp.container.pushManager.dataRefreshVersion.collectAsStateWithLifecycle()
+    var hasLoadedOnce by remember { mutableStateOf(false) }
+    val lastAutoRefreshMs = remember { longArrayOf(0L) }
+    var lastKnownToday by remember { mutableStateOf(LocalDate.now()) }
+
+    LaunchedEffect(Unit) {
+        loadAll()
+        hasLoadedOnce = true
+        lastAutoRefreshMs[0] = System.currentTimeMillis()
+        lastKnownToday = LocalDate.now()
+    }
+    LaunchedEffect(dataRefreshVersion) {
+        if (!hasLoadedOnce || dataRefreshVersion <= 0L) return@LaunchedEffect
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastAutoRefreshMs[0] < 1500L) return@LaunchedEffect
+        lastAutoRefreshMs[0] = nowMs
+        val today = LocalDate.now()
+        if (today != lastKnownToday) {
+            if (selectedDate == lastKnownToday) {
+                selectedDate = today
+                anchorDate = today
+            }
+            lastKnownToday = today
+        }
+        loadStats()
+        loadCalendarSummary()
+        loadOverview()
+    }
     LaunchedEffect(selectedScope, selectedSemesterId) { if (stats != null) loadStats() }
     LaunchedEffect(anchorDate, isWeekMode) { loadCalendarSummary() }
     LaunchedEffect(selectedDate) {
@@ -4638,15 +4665,22 @@ fun LeaveApprovalsScreen(
         }
     }
 
+    val dataRefreshVersion by SmartCampusApp.container.pushManager.dataRefreshVersion.collectAsStateWithLifecycle()
+    val lastAutoRefreshMs = remember { longArrayOf(0L) }
+
     fun loadFirstPage(
         targetStatus: String = statusFilter,
         targetRange: ApprovalDateRange = activeRange,
-        targetSearch: String = debouncedSearch
+        targetSearch: String = debouncedSearch,
+        silent: Boolean = false
     ) {
         requestGen += 1
         val gen = requestGen
+        lastAutoRefreshMs[0] = System.currentTimeMillis()
         scope.launch {
-            loading = true
+            if (!silent || requests.isEmpty()) {
+                loading = true
+            }
             loadingMore = false
             error = null
             runCatching {
@@ -4757,6 +4791,14 @@ fun LeaveApprovalsScreen(
     LaunchedEffect(semestersLoaded, statusFilter, activeRange.from, activeRange.to, debouncedSearch) {
         if (!semestersLoaded) return@LaunchedEffect
         loadFirstPage(statusFilter, activeRange, debouncedSearch)
+    }
+
+    // 回前台、收到新请假推送或全局数据刷新信号时静默刷新待审批列表
+    LaunchedEffect(dataRefreshVersion) {
+        if (!semestersLoaded || dataRefreshVersion <= 0L) return@LaunchedEffect
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastAutoRefreshMs[0] < 1500L) return@LaunchedEffect
+        loadFirstPage(statusFilter, activeRange, debouncedSearch, silent = true)
     }
 
     Scaffold(
@@ -5094,7 +5136,9 @@ fun LeaveApprovalsScreen(
                                                     repo.approveLeaveRequest(req.id, recordIds = null, leaveTypeId = chosenTypeId)
                                                 }.onSuccess {
                                                     selectedLeaveTypeOverrides = selectedLeaveTypeOverrides - req.id
-                                                    loadFirstPage()
+                                                    lastAutoRefreshMs[0] = System.currentTimeMillis()
+                                                    SmartCampusApp.container.pushManager.notifyDataRefreshNeeded()
+                                                    loadFirstPage(silent = true)
                                                     SmartCampusApp.container.pushManager.refreshUnreadCount()
                                                     snackbarHostState.showSnackbar("已批准 ${req.studentName} 的请假")
                                                 }.onFailure { error = it.localizedMessage }
@@ -5186,7 +5230,9 @@ fun LeaveApprovalsScreen(
                         error = null
                         runCatching { repo.rejectLeaveRequest(target.id, reasonText) }
                             .onSuccess {
-                                loadFirstPage()
+                                lastAutoRefreshMs[0] = System.currentTimeMillis()
+                                SmartCampusApp.container.pushManager.notifyDataRefreshNeeded()
+                                loadFirstPage(silent = true)
                                 SmartCampusApp.container.pushManager.refreshUnreadCount()
                                 snackbarHostState.showSnackbar("已驳回 ${target.studentName} 的请假")
                             }
@@ -5317,7 +5363,9 @@ fun LeaveApprovalsScreen(
                                 runCatching { repo.rejectLeaveRequest(target.id, reason, ids) }
                                     .onSuccess {
                                         selectedLeaveTypeOverrides = selectedLeaveTypeOverrides - target.id
-                                        loadFirstPage()
+                                        lastAutoRefreshMs[0] = System.currentTimeMillis()
+                                        SmartCampusApp.container.pushManager.notifyDataRefreshNeeded()
+                                        loadFirstPage(silent = true)
                                         SmartCampusApp.container.pushManager.refreshUnreadCount()
                                     }
                                     .onFailure { error = it.localizedMessage }
@@ -5336,7 +5384,9 @@ fun LeaveApprovalsScreen(
                                 runCatching { repo.approveLeaveRequest(target.id, ids, ltId) }
                                     .onSuccess {
                                         selectedLeaveTypeOverrides = selectedLeaveTypeOverrides - target.id
-                                        loadFirstPage()
+                                        lastAutoRefreshMs[0] = System.currentTimeMillis()
+                                        SmartCampusApp.container.pushManager.notifyDataRefreshNeeded()
+                                        loadFirstPage(silent = true)
                                         SmartCampusApp.container.pushManager.refreshUnreadCount()
                                     }
                                     .onFailure { error = it.localizedMessage }

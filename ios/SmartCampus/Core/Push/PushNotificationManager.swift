@@ -41,6 +41,8 @@ final class PushNotificationManager: NSObject {
     var lastSyncedAt: Date?
     var isSyncing: Bool = false
     var unreadCount: Int = 0
+    /// 全局业务数据刷新版本号：App 回前台、收到新推送、未读数变动或审批操作完成后递增，驱动看板与审批页静默刷新
+    var dataRefreshVersion: Int = 0
     var pendingNavigation: PushNavigationEvent?
 
     private var lastHandledNotificationId: Int?
@@ -251,6 +253,10 @@ final class PushNotificationManager: NSObject {
         )
     }
 
+    func notifyDataRefreshNeeded() {
+        dataRefreshVersion &+= 1
+    }
+
     func refreshUnreadCount() async {
         struct UnreadResponse: Decodable {
             let unread_count: Int
@@ -260,8 +266,12 @@ final class PushNotificationManager: NSObject {
             return
         }
         if let res: UnreadResponse = try? await APIClient.shared.request("/notifications/unread-count") {
+            let changed = res.unread_count != unreadCount
             unreadCount = res.unread_count
             try? await UNUserNotificationCenter.current().setBadgeCount(res.unread_count)
+            if changed {
+                notifyDataRefreshNeeded()
+            }
         }
     }
 
@@ -315,6 +325,7 @@ final class PushNotificationManager: NSObject {
         }
 
         handleDeepLink(route: effectiveRoute, type: type, studentId: studentId)
+        notifyDataRefreshNeeded()
         Task { await self.refreshUnreadCount() }
     }
 
@@ -373,6 +384,7 @@ extension PushNotificationManager: UNUserNotificationCenterDelegate {
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
         Task { @MainActor in
+            self.notifyDataRefreshNeeded()
             await self.refreshUnreadCount()
         }
         completionHandler([.banner, .sound, .badge])

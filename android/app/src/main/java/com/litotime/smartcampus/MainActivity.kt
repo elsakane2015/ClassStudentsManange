@@ -30,12 +30,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.litotime.smartcampus.core.designsystem.SmartCampusTheme
 import com.litotime.smartcampus.feature.auth.LoginScreen
 import com.litotime.smartcampus.feature.auth.ServerSetupScreen
 import com.litotime.smartcampus.navigation.RoleBasedHomeScreen
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private var needsRefreshOnResume = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -48,6 +52,25 @@ class MainActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.background
                 ) {
                     SmartCampusRoot()
+                }
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        needsRefreshOnResume = true
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (needsRefreshOnResume) {
+            needsRefreshOnResume = false
+            val container = SmartCampusApp.container
+            if (container.sessionManager.currentUser.value != null) {
+                container.pushManager.notifyDataRefreshNeeded()
+                lifecycleScope.launch {
+                    container.pushManager.refreshUnreadCount()
                 }
             }
         }

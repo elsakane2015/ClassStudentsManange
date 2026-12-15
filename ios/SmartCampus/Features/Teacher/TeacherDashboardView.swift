@@ -44,6 +44,10 @@ struct TeacherDashboardView: View {
     @State private var statDetailTarget: StatDetailTarget?
     @State private var showExportSheet = false
     @State private var showNotifications = false
+    @State private var pushManager = PushNotificationManager.shared
+    @State private var hasLoadedOnce = false
+    @State private var lastAutoRefreshAt: Date = .distantPast
+    @State private var lastKnownTodayKey: String = SCDateFormatter.todayString()
 
     enum CalendarViewMode: String, CaseIterable {
         case month = "月视图"
@@ -452,10 +456,20 @@ struct TeacherDashboardView: View {
             .sheet(isPresented: $showExportSheet) {
                 AttendanceExportSheet(semesters: semesters)
             }
-            .sheet(isPresented: $showNotifications) {
+            .sheet(isPresented: $showNotifications, onDismiss: {
+                Task { await refreshSilently(force: true) }
+            }) {
                 NavigationStack {
                     NotificationsView()
                 }
+            }
+            .onAppear {
+                guard hasLoadedOnce else { return }
+                Task { await refreshSilently() }
+            }
+            .onChange(of: pushManager.dataRefreshVersion) { _, _ in
+                guard hasLoadedOnce else { return }
+                Task { await refreshSilently() }
             }
             .task {
                 await loadAll()
@@ -963,6 +977,35 @@ struct TeacherDashboardView: View {
         await loadCalendarSummary()
         await loadOverview()
         await PushNotificationManager.shared.refreshUnreadCount()
+        hasLoadedOnce = true
+        lastAutoRefreshAt = Date()
+        lastKnownTodayKey = SCDateFormatter.todayString()
+    }
+
+    /// 前台恢复、收到新请假推送、审批返回或切回看板时静默刷新统计与明细（不闪烁整页加载态）
+    private func refreshSilently(force: Bool = false) async {
+        guard !isLoading else { return }
+        if !force && Date().timeIntervalSince(lastAutoRefreshAt) < 1.5 {
+            return
+        }
+        lastAutoRefreshAt = Date()
+
+        // 跨天自动将「今天」推进到最新日期
+        let todayKey = SCDateFormatter.todayString()
+        if todayKey != lastKnownTodayKey {
+            if selectedDateKey == lastKnownTodayKey {
+                let now = Date()
+                selectedDate = now
+                calendarAnchorDate = now
+            }
+            lastKnownTodayKey = todayKey
+        }
+
+        async let statsTask: Void = loadStats()
+        async let calTask: Void = loadCalendarSummary()
+        async let ovTask: Void = loadOverview()
+        async let unreadTask: Void = PushNotificationManager.shared.refreshUnreadCount()
+        _ = await (statsTask, calTask, ovTask, unreadTask)
     }
 
     private func loadStats() async {

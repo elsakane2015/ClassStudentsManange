@@ -171,10 +171,18 @@ fun StudentDashboardScreen(
         }
     }
 
-    fun loadAll() {
+    val dataRefreshVersion by SmartCampusApp.container.pushManager.dataRefreshVersion.collectAsStateWithLifecycle()
+    var hasLoadedOnce by remember { mutableStateOf(false) }
+    val lastAutoRefreshMs = remember { longArrayOf(0L) }
+    var lastKnownToday by remember { mutableStateOf(LocalDate.now()) }
+
+    fun loadAll(silent: Boolean = false) {
         scope.launch {
-            loading = true
+            if (!silent) {
+                loading = true
+            }
             error = null
+            lastAutoRefreshMs[0] = System.currentTimeMillis()
             runCatching {
                 leaveTypes = repo.fetchLeaveTypes().filter { it.isActive }
                 classPeriods = runCatching { repo.fetchClassPeriods() }.getOrDefault(emptyList())
@@ -230,10 +238,26 @@ fun StudentDashboardScreen(
                 }
             }.onFailure { error = it.localizedMessage ?: "加载失败" }
             loading = false
+            hasLoadedOnce = true
+            lastKnownToday = LocalDate.now()
         }
     }
 
     LaunchedEffect(Unit) { loadAll() }
+    LaunchedEffect(dataRefreshVersion) {
+        if (!hasLoadedOnce || dataRefreshVersion <= 0L) return@LaunchedEffect
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastAutoRefreshMs[0] < 1500L) return@LaunchedEffect
+        val today = LocalDate.now()
+        if (today != lastKnownToday) {
+            if (selectedDate == lastKnownToday) {
+                selectedDate = today
+                displayedMonth = YearMonth.from(today)
+            }
+            lastKnownToday = today
+        }
+        loadAll(silent = true)
+    }
     LaunchedEffect(selectedScope) { if (leaveTypes.isNotEmpty()) loadStats() }
     LaunchedEffect(displayedMonth) { if (leaveTypes.isNotEmpty()) loadCalendar() }
 
