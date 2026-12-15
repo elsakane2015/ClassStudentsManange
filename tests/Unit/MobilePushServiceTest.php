@@ -2,6 +2,7 @@
 
 namespace Tests\Unit;
 
+use App\Http\Controllers\Api\AttendanceController;
 use App\Http\Controllers\Api\MobileDeviceController;
 use App\Models\MobileDevice;
 use App\Services\MobilePushService;
@@ -73,5 +74,23 @@ class MobilePushServiceTest extends TestCase
         );
         $this->assertSame('63e5815e7fe8fd', $withToken['push_token']);
         $this->assertSame('development', $withToken['push_environment']);
+    }
+
+    public function test_count_pending_leave_requests_for_non_approver_roles_returns_null_and_empty_classes_returns_zero(): void
+    {
+        $regularStudent = (object) [
+            'role' => 'student',
+            'student' => (object) ['is_class_admin' => false, 'class_id' => 1],
+        ];
+        $this->assertNull(AttendanceController::countPendingLeaveRequestsForUser($regularStudent));
+
+        $parent = (object) ['role' => 'parent'];
+        $this->assertNull(AttendanceController::countPendingLeaveRequestsForUser($parent));
+
+        $dutyTeacher = (object) ['role' => 'duty_teacher'];
+        $this->assertNull(AttendanceController::countPendingLeaveRequestsForUser($dutyTeacher));
+
+        $teacherWithNoClasses = (object) ['role' => 'teacher'];
+        $this->assertSame(0, AttendanceController::countPendingLeaveRequestsForUser($teacherWithNoClasses, []));
     }
 }

@@ -65,6 +65,10 @@ class PushNotificationManager(
     private val _unreadCount = MutableStateFlow(0)
     val unreadCount: StateFlow<Int> = _unreadCount.asStateFlow()
 
+    /** 服务端同帧下发或看板校准的待审批请假单数，与未读红点同一渲染帧更新 */
+    private val _pendingLeaveCount = MutableStateFlow<Int?>(null)
+    val pendingLeaveCount: StateFlow<Int?> = _pendingLeaveCount.asStateFlow()
+
     /** 全局业务数据刷新版本号：App 回前台、收到推送、未读数变化或审批操作完成后递增，驱动看板与审批页静默刷新 */
     private val _dataRefreshVersion = MutableStateFlow(0L)
     val dataRefreshVersion: StateFlow<Long> = _dataRefreshVersion.asStateFlow()
@@ -104,6 +108,10 @@ class PushNotificationManager(
         val changed = next != _unreadCount.value
         _unreadCount.value = next
         if (changed) notifyDataRefreshNeeded()
+    }
+
+    fun syncPendingLeaveCount(count: Int?) {
+        _pendingLeaveCount.value = count?.coerceAtLeast(0)
     }
 
     fun notifyDataRefreshNeeded() {
@@ -241,14 +249,20 @@ class PushNotificationManager(
     suspend fun refreshUnreadCount() {
         if (!serverConfig.isConfigured || prefs.getToken().isNullOrBlank()) {
             _unreadCount.value = 0
+            _pendingLeaveCount.value = null
             return
         }
         runCatching {
             val res = apiClient.requestElement("/notifications/unread-count") as? JsonObject
             val next = (res?.get("unread_count")?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
-            val changed = next != _unreadCount.value
+            val nextPending = res?.get("pending_leave_requests")?.jsonPrimitive?.intOrNull?.coerceAtLeast(0)
+            val unreadChanged = next != _unreadCount.value
+            val pendingChanged = nextPending != null && nextPending != _pendingLeaveCount.value
             _unreadCount.value = next
-            if (changed) notifyDataRefreshNeeded()
+            if (nextPending != null) {
+                _pendingLeaveCount.value = nextPending
+            }
+            if (unreadChanged || pendingChanged) notifyDataRefreshNeeded()
         }
     }
 }

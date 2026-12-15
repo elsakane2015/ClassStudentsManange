@@ -37,14 +37,27 @@ class AppNotificationController extends Controller
 
     public function unreadCount(Request $request)
     {
-        $unreadCount = $request->user()
+        $user = $request->user();
+        $unreadCount = $user
             ->appNotifications()
             ->whereNull('read_at')
             ->count();
 
-        return response()->json([
+        $payload = [
             'unread_count' => $unreadCount,
-        ]);
+        ];
+
+        // 同步下发待审批请假计数，确保前端收到红点更新的同一帧即可更新看板待审批数字（零滞后）
+        try {
+            $pendingLeaves = AttendanceController::countPendingLeaveRequestsForUser($user);
+            if ($pendingLeaves !== null) {
+                $payload['pending_leave_requests'] = $pendingLeaves;
+            }
+        } catch (\Throwable $e) {
+            // 降级不影响通知未读数返回
+        }
+
+        return response()->json($payload);
     }
 
     public function markRead(Request $request, AppNotification $appNotification)

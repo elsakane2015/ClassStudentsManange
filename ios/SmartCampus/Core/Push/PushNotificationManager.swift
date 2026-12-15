@@ -41,6 +41,8 @@ final class PushNotificationManager: NSObject {
     var lastSyncedAt: Date?
     var isSyncing: Bool = false
     var unreadCount: Int = 0
+    /// 服务端同帧下发或看板同步的待审批请假单数，与未读红点同一渲染帧更新（消除红点先亮、数字慢一拍）
+    var pendingLeaveCount: Int? = nil
     /// 全局业务数据刷新版本号：App 回前台、收到新推送、未读数变动或审批操作完成后递增，驱动看板与审批页静默刷新
     var dataRefreshVersion: Int = 0
     var pendingNavigation: PushNavigationEvent?
@@ -257,19 +259,34 @@ final class PushNotificationManager: NSObject {
         dataRefreshVersion &+= 1
     }
 
+    func syncPendingLeaveCount(_ count: Int?) {
+        if let count {
+            pendingLeaveCount = max(0, count)
+        } else {
+            pendingLeaveCount = nil
+        }
+    }
+
     func refreshUnreadCount() async {
         struct UnreadResponse: Decodable {
             let unread_count: Int
+            let pending_leave_requests: Int?
         }
         guard KeychainHelper.shared.readToken() != nil else {
             unreadCount = 0
+            pendingLeaveCount = nil
             return
         }
         if let res: UnreadResponse = try? await APIClient.shared.request("/notifications/unread-count") {
-            let changed = res.unread_count != unreadCount
+            let unreadChanged = res.unread_count != unreadCount
+            let nextPending = res.pending_leave_requests.map { max(0, $0) }
+            let pendingChanged = nextPending != nil && nextPending != pendingLeaveCount
             unreadCount = res.unread_count
+            if let nextPending {
+                pendingLeaveCount = nextPending
+            }
             try? await UNUserNotificationCenter.current().setBadgeCount(res.unread_count)
-            if changed {
+            if unreadChanged || pendingChanged {
                 notifyDataRefreshNeeded()
             }
         }

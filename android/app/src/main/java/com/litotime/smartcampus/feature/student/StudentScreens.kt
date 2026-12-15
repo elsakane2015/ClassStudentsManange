@@ -172,8 +172,8 @@ fun StudentDashboardScreen(
     }
 
     val dataRefreshVersion by SmartCampusApp.container.pushManager.dataRefreshVersion.collectAsStateWithLifecycle()
+    val livePendingLeaveCount by SmartCampusApp.container.pushManager.pendingLeaveCount.collectAsStateWithLifecycle()
     var hasLoadedOnce by remember { mutableStateOf(false) }
-    val lastAutoRefreshMs = remember { longArrayOf(0L) }
     var lastKnownToday by remember { mutableStateOf(LocalDate.now()) }
 
     fun loadAll(silent: Boolean = false) {
@@ -182,7 +182,6 @@ fun StudentDashboardScreen(
                 loading = true
             }
             error = null
-            lastAutoRefreshMs[0] = System.currentTimeMillis()
             runCatching {
                 leaveTypes = repo.fetchLeaveTypes().filter { it.isActive }
                 classPeriods = runCatching { repo.fetchClassPeriods() }.getOrDefault(emptyList())
@@ -246,8 +245,6 @@ fun StudentDashboardScreen(
     LaunchedEffect(Unit) { loadAll() }
     LaunchedEffect(dataRefreshVersion) {
         if (!hasLoadedOnce || dataRefreshVersion <= 0L) return@LaunchedEffect
-        val nowMs = System.currentTimeMillis()
-        if (nowMs - lastAutoRefreshMs[0] < 1500L) return@LaunchedEffect
         val today = LocalDate.now()
         if (today != lastKnownToday) {
             if (selectedDate == lastKnownToday) {
@@ -303,11 +300,20 @@ fun StudentDashboardScreen(
                         Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = Color.White, modifier = Modifier.size(30.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text("班级考勤员工作台", color = Color.White, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            val effectivePending = livePendingLeaveCount ?: todayClassPendingCount
                             val subtitleText = when (val cnt = todayClassAnomalyStudents) {
-                                null -> "查看今日全班请假/标记情况与考勤维护"
-                                0 -> "今日全班出勤正常 · 点击查看完整考勤情况"
-                                else -> if (todayClassPendingCount > 0) {
-                                    "今日 $cnt 人有请假/标记（$todayClassPendingCount 条待审批）· 点看完整明细"
+                                null -> if (effectivePending > 0) {
+                                    "当前 $effectivePending 条待审批请假 · 点击查看完整考勤情况"
+                                } else {
+                                    "查看今日全班请假/标记情况与考勤维护"
+                                }
+                                0 -> if (effectivePending > 0) {
+                                    "当前 $effectivePending 条待审批请假 · 点看完整明细"
+                                } else {
+                                    "今日全班出勤正常 · 点击查看完整考勤情况"
+                                }
+                                else -> if (effectivePending > 0) {
+                                    "今日 $cnt 人有请假/标记（$effectivePending 条待审批）· 点看完整明细"
                                 } else {
                                     "今日 $cnt 人有请假/标记 · 点击查看完整明细"
                                 }

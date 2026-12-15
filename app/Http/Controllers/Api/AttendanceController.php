@@ -10,6 +10,58 @@ use Illuminate\Http\Request;
 
 class AttendanceController extends Controller
 {
+    /**
+     * 统计当前用户有权审批的待审批请假单数量（按 leave_batch_id 去重，与看板 stats 口径完全一致）。
+     * 无审批权限的角色（普通学生、家长、值班老师等）返回 null，避免额外查库。
+     */
+    public static function countPendingLeaveRequestsForUser($user, $resolvedClassIds = null): ?int
+    {
+        if (!$user) {
+            return null;
+        }
+
+        $role = (string) ($user->role ?? '');
+        $filterClassIds = null;
+
+        if (in_array($role, ['system_admin', 'school_admin', 'admin'], true)) {
+            $filterClassIds = null;
+        } elseif ($role === 'teacher') {
+            $filterClassIds = $resolvedClassIds !== null
+                ? collect($resolvedClassIds)
+                : $user->teacherClasses()->where('is_graduated', false)->pluck('id');
+        } elseif (in_array($role, ['department_manager', 'manager'], true)) {
+            if ($resolvedClassIds !== null) {
+                $filterClassIds = collect($resolvedClassIds);
+            } else {
+                $deptIds = $user->managedDepartments()->pluck('id');
+                $filterClassIds = $deptIds->isEmpty()
+                    ? collect()
+                    : \App\Models\SchoolClass::whereIn('department_id', $deptIds)->where('is_graduated', false)->pluck('id');
+            }
+        } elseif ($role === 'student' && $user->student && (bool) $user->student->is_class_admin && !empty($user->student->class_id)) {
+            $filterClassIds = $resolvedClassIds !== null
+                ? collect($resolvedClassIds)
+                : collect([(int) $user->student->class_id]);
+        } else {
+            return null;
+        }
+
+        if ($filterClassIds !== null && $filterClassIds->isEmpty()) {
+            return 0;
+        }
+
+        $pendingQuery = AttendanceRecord::withoutGlobalScope('day_attendance')
+            ->where('approval_status', 'pending')
+            ->where('is_self_applied', true);
+        if ($filterClassIds !== null) {
+            $pendingQuery->whereIn('class_id', $filterClassIds);
+        }
+
+        return (int) $pendingQuery
+            ->selectRaw("COUNT(DISTINCT COALESCE(leave_batch_id, CONCAT(student_id, '_', `date`, '_', COALESCE(leave_type_id, '0')))) as total")
+            ->value('total');
+    }
+
     public function stats(Request $request)
     {
         try {
@@ -98,15 +150,10 @@ class AttendanceController extends Controller
         }
         
         // Pending Requests from unified data source (attendance_records with approval_status='pending')
-        $pendingQuery = AttendanceRecord::withoutGlobalScope('day_attendance')
-            ->where('approval_status', 'pending')
-            ->where('is_self_applied', true);
-        if (in_array($user->role, ['teacher', 'department_manager', 'manager', 'student'], true)) {
-             $pendingQuery->whereIn('class_id', $classIds);
-        }
-        $pendingRequests = (int) $pendingQuery->clone()
-            ->selectRaw("COUNT(DISTINCT COALESCE(leave_batch_id, CONCAT(student_id, '_', `date`, '_', COALESCE(leave_type_id, '0')))) as total")
-            ->value('total');
+        $pendingRequests = self::countPendingLeaveRequestsForUser(
+            $user,
+            in_array($user->role, ['teacher', 'department_manager', 'manager', 'student'], true) ? $classIds : null
+        ) ?? 0;
 
         // Efficient breakdown query
         $attendanceStats = $attendanceQuery->clone()

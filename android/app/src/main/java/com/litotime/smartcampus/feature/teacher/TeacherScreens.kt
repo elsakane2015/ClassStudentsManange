@@ -258,11 +258,22 @@ fun TeacherDashboardScreen(
         }
     }
 
+    val statsGen = remember { intArrayOf(0) }
+
     fun loadStats() {
+        statsGen[0] += 1
+        val gen = statsGen[0]
         scope.launch {
             runCatching { repo.fetchTeacherStats(selectedScope, selectedSemesterId) }
-                .onSuccess { stats = it }
-                .onFailure { error = it.localizedMessage }
+                .onSuccess { fetched ->
+                    if (gen == statsGen[0]) {
+                        stats = fetched
+                        SmartCampusApp.container.pushManager.syncPendingLeaveCount(fetched.pendingRequests)
+                    }
+                }
+                .onFailure {
+                    if (gen == statsGen[0]) error = it.localizedMessage
+                }
         }
     }
 
@@ -307,33 +318,30 @@ fun TeacherDashboardScreen(
         scope.launch {
             loading = true
             error = null
+            // 先并发抢跑统计、日历与概览，避免被基础字典接口串行拖慢待审批数字展示
+            loadStats()
+            loadCalendarSummary()
+            loadOverview()
             leaveTypes = runCatching { repo.fetchLeaveTypes().filter { it.isActive } }.getOrDefault(emptyList())
             semesters = runCatching { repo.fetchSemesters() }.getOrDefault(emptyList())
             timeSlots = runCatching { repo.fetchTimeSlots() }.getOrDefault(emptyList())
             classPeriods = runCatching { repo.fetchClassPeriods() }.getOrDefault(emptyList())
-            loadStats()
-            loadCalendarSummary()
-            loadOverview()
             loading = false
         }
     }
 
     val dataRefreshVersion by SmartCampusApp.container.pushManager.dataRefreshVersion.collectAsStateWithLifecycle()
+    val livePendingLeaveCount by SmartCampusApp.container.pushManager.pendingLeaveCount.collectAsStateWithLifecycle()
     var hasLoadedOnce by remember { mutableStateOf(false) }
-    val lastAutoRefreshMs = remember { longArrayOf(0L) }
     var lastKnownToday by remember { mutableStateOf(LocalDate.now()) }
 
     LaunchedEffect(Unit) {
         loadAll()
         hasLoadedOnce = true
-        lastAutoRefreshMs[0] = System.currentTimeMillis()
         lastKnownToday = LocalDate.now()
     }
     LaunchedEffect(dataRefreshVersion) {
         if (!hasLoadedOnce || dataRefreshVersion <= 0L) return@LaunchedEffect
-        val nowMs = System.currentTimeMillis()
-        if (nowMs - lastAutoRefreshMs[0] < 1500L) return@LaunchedEffect
-        lastAutoRefreshMs[0] = nowMs
         val today = LocalDate.now()
         if (today != lastKnownToday) {
             if (selectedDate == lastKnownToday) {
@@ -662,13 +670,14 @@ fun TeacherDashboardScreen(
                         onClick = { statDetailTarget = StatDetailTarget("出勤明细", null, "present", null) }
                     )
                 }
+                val pendingDisplayCount = livePendingLeaveCount ?: st.pendingRequests
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     StatMetricCard(
                         title = "待审批请假",
-                        value = "${st.pendingRequests}",
+                        value = "$pendingDisplayCount",
                         icon = Icons.Rounded.Inbox,
-                        color = if (st.pendingRequests > 0) Color(0xFFEA580C) else Color(0xFF64748B),
-                        subtitle = if (st.pendingRequests > 0) "点击前往审批 →" else "暂无待办",
+                        color = if (pendingDisplayCount > 0) Color(0xFFEA580C) else Color(0xFF64748B),
+                        subtitle = if (pendingDisplayCount > 0) "点击前往审批 →" else "暂无待办",
                         modifier = Modifier.weight(1f),
                         onClick = onOpenApprovals
                     )
@@ -4666,7 +4675,7 @@ fun LeaveApprovalsScreen(
     }
 
     val dataRefreshVersion by SmartCampusApp.container.pushManager.dataRefreshVersion.collectAsStateWithLifecycle()
-    val lastAutoRefreshMs = remember { longArrayOf(0L) }
+    val lastSelfMutationMs = remember { longArrayOf(0L) }
 
     fun loadFirstPage(
         targetStatus: String = statusFilter,
@@ -4676,7 +4685,6 @@ fun LeaveApprovalsScreen(
     ) {
         requestGen += 1
         val gen = requestGen
-        lastAutoRefreshMs[0] = System.currentTimeMillis()
         scope.launch {
             if (!silent || requests.isEmpty()) {
                 loading = true
@@ -4793,11 +4801,11 @@ fun LeaveApprovalsScreen(
         loadFirstPage(statusFilter, activeRange, debouncedSearch)
     }
 
-    // 回前台、收到新请假推送或全局数据刷新信号时静默刷新待审批列表
+    // 回前台、收到新请假推送或全局数据刷新信号时静默刷新待审批列表（仅过滤自身刚审批触发的 1s 回声）
     LaunchedEffect(dataRefreshVersion) {
         if (!semestersLoaded || dataRefreshVersion <= 0L) return@LaunchedEffect
         val nowMs = System.currentTimeMillis()
-        if (nowMs - lastAutoRefreshMs[0] < 1500L) return@LaunchedEffect
+        if (nowMs - lastSelfMutationMs[0] < 1000L) return@LaunchedEffect
         loadFirstPage(statusFilter, activeRange, debouncedSearch, silent = true)
     }
 
@@ -5136,7 +5144,7 @@ fun LeaveApprovalsScreen(
                                                     repo.approveLeaveRequest(req.id, recordIds = null, leaveTypeId = chosenTypeId)
                                                 }.onSuccess {
                                                     selectedLeaveTypeOverrides = selectedLeaveTypeOverrides - req.id
-                                                    lastAutoRefreshMs[0] = System.currentTimeMillis()
+                                                    lastSelfMutationMs[0] = System.currentTimeMillis()
                                                     SmartCampusApp.container.pushManager.notifyDataRefreshNeeded()
                                                     loadFirstPage(silent = true)
                                                     SmartCampusApp.container.pushManager.refreshUnreadCount()
@@ -5230,7 +5238,7 @@ fun LeaveApprovalsScreen(
                         error = null
                         runCatching { repo.rejectLeaveRequest(target.id, reasonText) }
                             .onSuccess {
-                                lastAutoRefreshMs[0] = System.currentTimeMillis()
+                                lastSelfMutationMs[0] = System.currentTimeMillis()
                                 SmartCampusApp.container.pushManager.notifyDataRefreshNeeded()
                                 loadFirstPage(silent = true)
                                 SmartCampusApp.container.pushManager.refreshUnreadCount()
@@ -5363,7 +5371,7 @@ fun LeaveApprovalsScreen(
                                 runCatching { repo.rejectLeaveRequest(target.id, reason, ids) }
                                     .onSuccess {
                                         selectedLeaveTypeOverrides = selectedLeaveTypeOverrides - target.id
-                                        lastAutoRefreshMs[0] = System.currentTimeMillis()
+                                        lastSelfMutationMs[0] = System.currentTimeMillis()
                                         SmartCampusApp.container.pushManager.notifyDataRefreshNeeded()
                                         loadFirstPage(silent = true)
                                         SmartCampusApp.container.pushManager.refreshUnreadCount()
@@ -5384,7 +5392,7 @@ fun LeaveApprovalsScreen(
                                 runCatching { repo.approveLeaveRequest(target.id, ids, ltId) }
                                     .onSuccess {
                                         selectedLeaveTypeOverrides = selectedLeaveTypeOverrides - target.id
-                                        lastAutoRefreshMs[0] = System.currentTimeMillis()
+                                        lastSelfMutationMs[0] = System.currentTimeMillis()
                                         SmartCampusApp.container.pushManager.notifyDataRefreshNeeded()
                                         loadFirstPage(silent = true)
                                         SmartCampusApp.container.pushManager.refreshUnreadCount()

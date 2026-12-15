@@ -412,7 +412,7 @@ struct StudentDashboardView: View {
             }
             .onChange(of: pushManager.dataRefreshVersion) { _, _ in
                 guard hasLoadedOnce else { return }
-                Task { await refreshSilently() }
+                Task { await refreshSilently(force: true) }
             }
             .task {
                 await loadAll()
@@ -452,14 +452,20 @@ struct StudentDashboardView: View {
     }
 
     private var classWorkbenchSubtitle: String {
+        let effectivePending = pushManager.pendingLeaveCount ?? todayClassPendingCount
         guard let count = todayClassAnomalyStudents else {
+            if effectivePending > 0 {
+                return "当前 \(effectivePending) 条待审批请假 · 点击查看完整考勤情况"
+            }
             return "查看今日全班请假/标记情况与考勤维护"
         }
-        if count == 0 {
+        if count == 0 && effectivePending == 0 {
             return "今日全班出勤正常 · 点击查看完整考勤情况"
         }
-        if todayClassPendingCount > 0 {
-            return "今日 \(count) 人有请假/标记（\(todayClassPendingCount) 条待审批）· 点看完整明细"
+        if effectivePending > 0 {
+            return count > 0
+                ? "今日 \(count) 人有请假/标记（\(effectivePending) 条待审批）· 点看完整明细"
+                : "当前 \(effectivePending) 条待审批请假 · 点看完整明细"
         }
         return "今日 \(count) 人有请假/标记 · 点击查看完整明细"
     }
@@ -501,9 +507,11 @@ struct StudentDashboardView: View {
     }
 
     private func refreshSilently(force: Bool = false) async {
-        guard !isLoading else { return }
-        if !force && Date().timeIntervalSince(lastAutoRefreshAt) < 1.5 {
-            return
+        if !force {
+            guard !isLoading else { return }
+            if Date().timeIntervalSince(lastAutoRefreshAt) < 1.5 {
+                return
+            }
         }
         lastAutoRefreshAt = Date()
 
@@ -520,8 +528,7 @@ struct StudentDashboardView: View {
         async let s: Void = loadStats()
         async let m: Void = loadMonthCalendar()
         async let c: Void = loadTodayClassOverviewSummary()
-        async let u: Void = PushNotificationManager.shared.refreshUnreadCount()
-        _ = await (s, m, c, u)
+        _ = await (s, m, c)
     }
 
     private func loadTodayClassOverviewSummary() async {

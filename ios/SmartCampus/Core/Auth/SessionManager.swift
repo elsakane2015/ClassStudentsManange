@@ -44,8 +44,9 @@ final class SessionManager {
             currentUser = user
             PushNotificationManager.shared.unreadCount = user.unreadNotificationsCount ?? 0
             Task {
-                await PushNotificationManager.shared.requestPermissionAndRegister()
-                await PushNotificationManager.shared.refreshUnreadCount()
+                async let reg: Void = PushNotificationManager.shared.requestPermissionAndRegister()
+                async let unread: Void = PushNotificationManager.shared.refreshUnreadCount()
+                _ = await (reg, unread)
             }
         } catch {
             KeychainHelper.shared.clearToken()
@@ -75,8 +76,9 @@ final class SessionManager {
         PushNotificationManager.shared.unreadCount = me.unreadNotificationsCount ?? 0
 
         Task {
-            await PushNotificationManager.shared.requestPermissionAndRegister()
-            await PushNotificationManager.shared.refreshUnreadCount()
+            async let reg: Void = PushNotificationManager.shared.requestPermissionAndRegister()
+            async let unread: Void = PushNotificationManager.shared.refreshUnreadCount()
+            _ = await (reg, unread)
         }
     }
 
@@ -111,6 +113,7 @@ final class SessionManager {
         KeychainHelper.shared.clearToken()
         currentUser = nil
         PushNotificationManager.shared.unreadCount = 0
+        PushNotificationManager.shared.syncPendingLeaveCount(nil)
         PushNotificationManager.shared.clearPendingNavigation()
     }
 }

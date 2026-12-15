@@ -65,10 +65,8 @@ class SessionManager(
                 val user = User.fromJson(meObj)
                 _currentUser.value = user
                 pushManager.setUnreadCount(user.unreadNotificationsCount)
-                scope.launch {
-                    pushManager.syncDeviceWithBackend()
-                    pushManager.refreshUnreadCount()
-                }
+                scope.launch { pushManager.refreshUnreadCount() }
+                scope.launch { pushManager.syncDeviceWithBackend() }
             } else {
                 prefs.clearToken()
                 _currentUser.value = null
@@ -100,10 +98,8 @@ class SessionManager(
         _currentUser.value = user
         pushManager.setUnreadCount(user.unreadNotificationsCount)
 
-        scope.launch {
-            pushManager.syncDeviceWithBackend()
-            pushManager.refreshUnreadCount()
-        }
+        scope.launch { pushManager.refreshUnreadCount() }
+        scope.launch { pushManager.syncDeviceWithBackend() }
     }
 
     suspend fun logout() {
@@ -123,6 +119,7 @@ class SessionManager(
         prefs.clearToken()
         _currentUser.value = null
         pushManager.setUnreadCount(0)
+        pushManager.syncPendingLeaveCount(null)
         pushManager.consumePendingDestination()
     }
 }

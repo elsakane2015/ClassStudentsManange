@@ -78,6 +78,7 @@ struct LeaveApprovalsView: View {
     @State private var hapticSuccess = 0
     @State private var pushManager = PushNotificationManager.shared
     @State private var lastAutoRefreshAt: Date = .distantPast
+    @State private var lastSelfMutationAt: Date = .distantPast
 
     private var activeLeaveTypes: [LeaveType] {
         let active = leaveTypes.filter(\.isActiveFlag)
@@ -345,7 +346,8 @@ struct LeaveApprovalsView: View {
             }
             .onChange(of: pushManager.dataRefreshVersion) { _, _ in
                 guard hasInitialized else { return }
-                guard Date().timeIntervalSince(lastAutoRefreshAt) >= 1.5 else { return }
+                // 仅忽略本页刚完成审批操作触发的自身回声；外部推送/回前台立即刷新绝不吞没
+                guard Date().timeIntervalSince(lastSelfMutationAt) >= 1.0 else { return }
                 Task { await loadFirstPage(silent: true) }
             }
             .task {
@@ -812,6 +814,7 @@ struct LeaveApprovalsView: View {
             hapticSuccess += 1
             showToast("已批准 \(req.student?.name ?? "学生") 的请假")
             lastAutoRefreshAt = Date()
+            lastSelfMutationAt = Date()
             PushNotificationManager.shared.notifyDataRefreshNeeded()
             async let refreshList: Void = loadFirstPage(silent: true)
             async let refreshBadge: Void = PushNotificationManager.shared.refreshUnreadCount()
@@ -833,6 +836,7 @@ struct LeaveApprovalsView: View {
             hapticSuccess += 1
             showToast("已驳回 \(req.student?.name ?? "学生") 的请假")
             lastAutoRefreshAt = Date()
+            lastSelfMutationAt = Date()
             PushNotificationManager.shared.notifyDataRefreshNeeded()
             async let refreshList: Void = loadFirstPage(silent: true)
             async let refreshBadge: Void = PushNotificationManager.shared.refreshUnreadCount()

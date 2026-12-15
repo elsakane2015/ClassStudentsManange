@@ -48,6 +48,7 @@ struct TeacherDashboardView: View {
     @State private var hasLoadedOnce = false
     @State private var lastAutoRefreshAt: Date = .distantPast
     @State private var lastKnownTodayKey: String = SCDateFormatter.todayString()
+    @State private var statsGeneration: Int = 0
 
     enum CalendarViewMode: String, CaseIterable {
         case month = "月视图"
@@ -267,7 +268,7 @@ struct TeacherDashboardView: View {
                             Button {
                                 onOpenApprovals()
                             } label: {
-                                let pending = stats.pendingRequests?.value ?? 0
+                                let pending = pushManager.pendingLeaveCount ?? stats.pendingRequests?.value ?? 0
                                 StatMetricCard(
                                     title: "待审批请假",
                                     value: "\(pending)",
@@ -469,7 +470,7 @@ struct TeacherDashboardView: View {
             }
             .onChange(of: pushManager.dataRefreshVersion) { _, _ in
                 guard hasLoadedOnce else { return }
-                Task { await refreshSilently() }
+                Task { await refreshSilently(force: true) }
             }
             .task {
                 await loadAll()
@@ -963,30 +964,34 @@ struct TeacherDashboardView: View {
         errorMessage = nil
         defer { isLoading = false }
 
+        // 统计数据与基础字典并发抢跑，避免首屏等待字典接口拖慢「待审批请假」数字展示
+        async let statsTask: Void = loadStats()
         async let typesReq = AttendanceRepository.fetchLeaveTypes()
         async let semReq = AttendanceRepository.fetchSemesters()
         async let slotsReq = AttendanceRepository.fetchTimeSlots()
         async let periodsReq = AttendanceRepository.fetchClassPeriods()
+        async let calTask: Void = loadCalendarSummary()
+        async let ovTask: Void = loadOverview()
+        async let unreadTask: Void = PushNotificationManager.shared.refreshUnreadCount()
 
         if let types = try? await typesReq { leaveTypes = types }
         if let sems = try? await semReq { semesters = sems }
         if let slots = try? await slotsReq { timeSlots = slots }
         if let periods = try? await periodsReq { classPeriods = periods }
+        _ = await (statsTask, calTask, ovTask, unreadTask)
 
-        await loadStats()
-        await loadCalendarSummary()
-        await loadOverview()
-        await PushNotificationManager.shared.refreshUnreadCount()
         hasLoadedOnce = true
         lastAutoRefreshAt = Date()
         lastKnownTodayKey = SCDateFormatter.todayString()
     }
 
-    /// 前台恢复、收到新请假推送、审批返回或切回看板时静默刷新统计与明细（不闪烁整页加载态）
+    /// 前台恢复、收到新请假推送、审批返回或切回看板时静默刷新统计与明细（force 时绝不被加载态或 1.5s 节流吞掉）
     private func refreshSilently(force: Bool = false) async {
-        guard !isLoading else { return }
-        if !force && Date().timeIntervalSince(lastAutoRefreshAt) < 1.5 {
-            return
+        if !force {
+            guard !isLoading else { return }
+            if Date().timeIntervalSince(lastAutoRefreshAt) < 1.5 {
+                return
+            }
         }
         lastAutoRefreshAt = Date()
 
@@ -1004,14 +1009,21 @@ struct TeacherDashboardView: View {
         async let statsTask: Void = loadStats()
         async let calTask: Void = loadCalendarSummary()
         async let ovTask: Void = loadOverview()
-        async let unreadTask: Void = PushNotificationManager.shared.refreshUnreadCount()
-        _ = await (statsTask, calTask, ovTask, unreadTask)
+        _ = await (statsTask, calTask, ovTask)
     }
 
     private func loadStats() async {
+        statsGeneration += 1
+        let gen = statsGeneration
         do {
-            stats = try await AttendanceRepository.fetchTeacherStats(scope: scope, semesterId: selectedSemesterId)
+            let fetched = try await AttendanceRepository.fetchTeacherStats(scope: scope, semesterId: selectedSemesterId)
+            guard gen == statsGeneration else { return }
+            stats = fetched
+            if let pending = fetched.pendingRequests?.value {
+                pushManager.syncPendingLeaveCount(pending)
+            }
         } catch {
+            guard gen == statsGeneration else { return }
             guard !error.isCancellationError else { return }
             errorMessage = error.localizedDescription
         }
