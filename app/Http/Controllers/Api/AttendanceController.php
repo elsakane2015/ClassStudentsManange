@@ -2881,11 +2881,13 @@ class AttendanceController extends Controller
                             $typeName = $leaveTypeModel ? $leaveTypeModel->name : $record->status;
                         }
                         
-                        // Add detail label (time slot name, option, period names, etc.)
-                        if (isset($details['time_slot_name'])) {
-                            $detailLabel = $details['time_slot_name'];
-                        } elseif (isset($details['display_label'])) {
+                        // Add detail label (display_label / period_names first, avoiding stale time_slot_name)
+                        if (!empty($details['display_label'])) {
                             $detailLabel = $details['display_label'];
+                        } elseif (!empty($details['period_names']) && is_array($details['period_names'])) {
+                            $detailLabel = self::formatAttendancePeriodNames($details['period_names']);
+                        } elseif (!empty($details['time_slot_name']) && empty($details['is_custom'])) {
+                            $detailLabel = $details['time_slot_name'];
                         } elseif ($record->details && $record->leaveType && $record->leaveType->input_config) {
                             $config = is_string($record->leaveType->input_config) ? json_decode($record->leaveType->input_config, true) : $record->leaveType->input_config;
                             
@@ -4232,9 +4234,14 @@ class AttendanceController extends Controller
                         if (!empty($periodNamesFromIds)) {
                             $detailContent .= '-' . implode('、', $periodNamesFromIds);
                         }
-                    } elseif (isset($details['option_label']) && !empty($details['option_label'])) {
+                    } elseif (!empty($periodNamesFromIds)) {
+                        // 明确选择了节次时优先使用节次名称，避免被历史残留的 time_slot_name 污染
+                        $detailContent = implode('、', $periodNamesFromIds);
+                    } elseif (isset($details['period_names']) && !empty($details['period_names'])) {
+                        $detailContent = implode('、', $details['period_names']);
+                    } elseif (isset($details['option_label']) && !empty($details['option_label']) && empty($details['is_custom'])) {
                         $detailContent = $details['option_label'];
-                    } elseif (isset($details['time_slot_name']) && !empty($details['time_slot_name'])) {
+                    } elseif (isset($details['time_slot_name']) && !empty($details['time_slot_name']) && empty($details['is_custom'])) {
                         $detailContent = $details['time_slot_name'];
                     } elseif (isset($details['option']) && !empty($details['option'])) {
                         $optionMap = [
@@ -4245,11 +4252,6 @@ class AttendanceController extends Controller
                             'evening_exercise' => '晚操'
                         ];
                         $detailContent = $optionMap[$details['option']] ?? $details['option'];
-                    } elseif (!empty($periodNamesFromIds)) {
-                        // 只有节次信息
-                        $detailContent = implode('、', $periodNamesFromIds);
-                    } elseif (isset($details['period_names']) && !empty($details['period_names'])) {
-                        $detailContent = implode('、', $details['period_names']);
                     } elseif (isset($details['periods']) && !empty($details['periods'])) {
                         // 根据 periods（节次ID数组）查询系统配置获取节次名称
                         $periodNames = [];

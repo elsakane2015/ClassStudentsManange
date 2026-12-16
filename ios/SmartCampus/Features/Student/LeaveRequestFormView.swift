@@ -373,12 +373,25 @@ struct LeaveRequestFormView: View {
         }
     }
 
+    private func matchedSlotId(for periodIds: Set<Int>) -> Int? {
+        guard !periodIds.isEmpty else { return nil }
+        let allowedIds = Set(allSelectablePeriods.map(\.id))
+        for slot in timeSlots {
+            let slotSet = Set((slot.periodIds ?? []).filter { allowedIds.contains($0) })
+            if !slotSet.isEmpty && slotSet == periodIds {
+                return slot.id
+            }
+        }
+        return nil
+    }
+
     private func togglePeriod(_ id: Int) {
         if selectedPeriodIds.contains(id) {
             selectedPeriodIds.remove(id)
         } else {
             selectedPeriodIds.insert(id)
         }
+        selectedTimeSlotId = matchedSlotId(for: selectedPeriodIds)
     }
 
     private func loadInitialConfig() async {
@@ -475,7 +488,10 @@ struct LeaveRequestFormView: View {
             "reason": effectiveReason
         ]
 
-        if let slotId = selectedTimeSlotId {
+        let effectiveSlotId = selectedPeriodIds.isEmpty
+            ? selectedTimeSlotId
+            : matchedSlotId(for: selectedPeriodIds)
+        if let slotId = effectiveSlotId {
             payload["time_slot_id"] = slotId
         }
         if !selectedPeriodIds.isEmpty {
@@ -487,7 +503,10 @@ struct LeaveRequestFormView: View {
 
         var details: [String: Any] = [:]
         if !selectedOptionKey.isEmpty {
-            details["option"] = selectedOptionKey
+            let isStaleSlotOption = selectedOptionKey.hasPrefix("time_slot_") && effectiveSlotId == nil && !selectedPeriodIds.isEmpty
+            if !isStaleSlotOption {
+                details["option"] = selectedOptionKey
+            }
             if selectedOptionKey == "am" || selectedOptionKey == "pm" {
                 payload["half_day"] = selectedOptionKey
             }

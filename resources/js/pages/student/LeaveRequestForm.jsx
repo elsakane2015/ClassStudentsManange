@@ -142,6 +142,7 @@ export default function LeaveRequestForm() {
     // Set default option when leave type changes and has duration_select
     useEffect(() => {
         if (!formData.type || !leaveTypes.length) return;
+        if (formData.details?.is_custom) return;
         if (formData.details?.period_ids?.some(id => periods.find(period => period.id === id)?.scene === 'evening_study')) return;
 
         const selectedType = leaveTypes.find(t => t.slug === formData.type);
@@ -499,6 +500,7 @@ export default function LeaveRequestForm() {
                             option: `time_slot_${slot.id}`,
                             option_label: slot.name,
                             option_periods: effectivePeriodIds.length,
+                            is_custom: false,
                         }
                     }));
                 };
@@ -530,7 +532,7 @@ export default function LeaveRequestForm() {
                             })}
                         </div>
 
-                        {selectedSlot && (
+                        {(selectedSlot || showPeriodDetail || filteredTimeSlots.length > 0) && (
                             <div className="mt-2">
                                 <button
                                     type="button"
@@ -547,7 +549,9 @@ export default function LeaveRequestForm() {
                                         <div className="flex flex-wrap gap-2">
                                             {eligiblePeriods.map(period => {
                                                 const isSelected = formData.details.period_ids?.includes(period.id);
-                                                const isInSlot = getEffectiveSlotPeriodIds(selectedSlot).includes(Number(period.id));
+                                                const isInSlot = selectedSlot
+                                                    ? getEffectiveSlotPeriodIds(selectedSlot).includes(Number(period.id))
+                                                    : false;
                                                 return (
                                                     <label
                                                         key={period.id}
@@ -564,21 +568,46 @@ export default function LeaveRequestForm() {
                                                             checked={isSelected}
                                                             onChange={() => {
                                                                 const currentIds = formData.details.period_ids || [];
-                                                                let newIds;
-                                                                if (isSelected) {
-                                                                    newIds = currentIds.filter(id => id !== period.id);
-                                                                } else {
-                                                                    newIds = [...currentIds, period.id];
-                                                                }
-                                                                setFormData(prev => ({
-                                                                    ...prev,
-                                                                    details: {
-                                                                        ...prev.details,
-                                                                        period_ids: newIds,
-                                                                        period_names: newIds.map(id => periods.find(item => Number(item.id) === Number(id))?.name).filter(Boolean),
-                                                                        option_periods: newIds.length
+                                                                const rawNewIds = isSelected
+                                                                    ? currentIds.filter(id => id !== period.id)
+                                                                    : [...currentIds, period.id];
+                                                                const newIds = Array.from(new Set(rawNewIds.map(Number))).sort((a, b) => a - b);
+                                                                const matchedSlot = filteredTimeSlots.find(slot => {
+                                                                    const slotIds = Array.from(new Set(getEffectiveSlotPeriodIds(slot).map(Number))).sort((a, b) => a - b);
+                                                                    return slotIds.length === newIds.length && slotIds.every((v, idx) => v === newIds[idx]);
+                                                                });
+                                                                const newPeriodNames = eligiblePeriods
+                                                                    .filter(item => newIds.includes(Number(item.id)))
+                                                                    .map(item => item.name);
+                                                                setSelectedTimeSlotId(matchedSlot ? matchedSlot.id : null);
+                                                                setFormData(prev => {
+                                                                    const nextDetails = { ...prev.details };
+                                                                    nextDetails.period_ids = newIds;
+                                                                    nextDetails.period_names = newPeriodNames;
+                                                                    nextDetails.option_periods = newIds.length;
+                                                                    if (matchedSlot) {
+                                                                        nextDetails.time_slot_id = matchedSlot.id;
+                                                                        nextDetails.time_slot_name = matchedSlot.name;
+                                                                        nextDetails.option = `time_slot_${matchedSlot.id}`;
+                                                                        nextDetails.option_label = matchedSlot.name;
+                                                                        nextDetails.display_label = matchedSlot.name;
+                                                                        nextDetails.is_custom = false;
+                                                                    } else {
+                                                                        delete nextDetails.time_slot_id;
+                                                                        delete nextDetails.time_slot_name;
+                                                                        delete nextDetails.option_label;
+                                                                        delete nextDetails.display_label;
+                                                                        if (typeof nextDetails.option === 'string' && /^time_slot_\d+$/.test(nextDetails.option)) {
+                                                                            delete nextDetails.option;
+                                                                        }
+                                                                        nextDetails.is_custom = true;
                                                                     }
-                                                                }));
+                                                                    return {
+                                                                        ...prev,
+                                                                        time_slot_id: matchedSlot ? matchedSlot.id : null,
+                                                                        details: nextDetails
+                                                                    };
+                                                                });
                                                             }}
                                                         />
                                                         {period.name}

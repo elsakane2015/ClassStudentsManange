@@ -613,6 +613,8 @@ data class AttendanceRecord(
     val periodNameSnapshot: String? = null,
     val rollCallType: String? = null,
     val rollCallTime: String? = null,
+    val detailsOriginalStatus: String? = null,
+    val detailsIsCustom: Boolean = false,
     val detailsText: String? = null,
     val detailsOption: String? = null,
     val detailsOptionLabel: String? = null,
@@ -638,6 +640,19 @@ data class AttendanceRecord(
         get() = when {
             !leaveTypeName.isNullOrBlank() -> leaveTypeName
             !eveningStudyStatusName.isNullOrBlank() -> eveningStudyStatusName
+            sourceType == "roll_call" -> when (detailsOriginalStatus?.trim()) {
+                "late" -> "迟到"
+                "early_leave" -> "早退"
+                "absent", null, "" -> "旷课"
+                else -> when (status) {
+                    "present" -> "出勤"
+                    "absent" -> "缺勤"
+                    "late" -> "迟到"
+                    "early_leave" -> "早退"
+                    "excused", "leave" -> "请假"
+                    else -> status
+                }
+            }
             status == "present" -> "出勤"
             status == "absent" -> "缺勤"
             status == "late" -> "迟到"
@@ -755,6 +770,8 @@ data class AttendanceRecord(
                 periodNameSnapshot = o.str("period_name_snapshot"),
                 rollCallType = details?.str("roll_call_type"),
                 rollCallTime = details?.str("roll_call_time"),
+                detailsOriginalStatus = details?.str("original_status"),
+                detailsIsCustom = details?.boolVal("is_custom") == true,
                 detailsText = details?.str("text"),
                 detailsOption = details?.str("option"),
                 detailsOptionLabel = details?.str("option_label"),
@@ -860,7 +877,10 @@ data class DayRecordGroup(
             return grouped.mapNotNull { (key, items) ->
                 val first = items.firstOrNull() ?: return@mapNotNull null
                 val allIds = items.flatMap { it.extractedPeriodIds(classPeriods) }.distinct().sorted()
-                val preferredSlotName = items.firstNotNullOfOrNull { it.detailsTimeSlotName?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                val preferredSlotName = items.firstNotNullOfOrNull { item ->
+                    if (item.detailsIsCustom) null
+                    else item.detailsTimeSlotName?.trim()?.takeIf { s -> s.isNotEmpty() }
+                }
                 val detailLabel = if (allIds.isNotEmpty()) {
                     PeriodFormatter.formatDetailedPeriodSummary(allIds, classPeriods, timeSlots, preferredSlotName)
                         .ifBlank { first.concisePeriodLabel(classPeriods, timeSlots) }

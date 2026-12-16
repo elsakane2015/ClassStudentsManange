@@ -2226,12 +2226,12 @@ struct StudentAttendanceActionSheet: View {
 
     /// 当日已有标记（多节次自动合并为 1 条，如 "上午（早读/早操/第1-3节）"）
     private var groupedDayRecords: [DayRecordGroup] {
-        DayRecordGroup.build(from: dayRecords, classPeriods: regularPeriods, timeSlots: timeSlots, groupByDate: false)
+        DayRecordGroup.build(from: dayRecords, classPeriods: classPeriods, timeSlots: timeSlots, groupByDate: false)
     }
 
     /// 近期历史异常（同日同批次合并）
     private var groupedHistoryRecords: [DayRecordGroup] {
-        DayRecordGroup.build(from: historyRecords, classPeriods: regularPeriods, timeSlots: timeSlots, groupByDate: true)
+        DayRecordGroup.build(from: historyRecords, classPeriods: classPeriods, timeSlots: timeSlots, groupByDate: true)
     }
 
     /// 已被当日其他记录占用的节次集合（用于节次网格小橙点提示）
@@ -3926,8 +3926,8 @@ private struct StatDetailStudentDisplay {
             if !merged.isEmpty { return merged }
         }
         for candidate in [
-            primary.details?.value?.timeSlotName,
             primary.details?.value?.displayLabel,
+            primary.details?.value?.isCustom?.value == true ? nil : primary.details?.value?.timeSlotName,
             primary.details?.value?.optionLabel,
             primary.periodNameSnapshot
         ] {

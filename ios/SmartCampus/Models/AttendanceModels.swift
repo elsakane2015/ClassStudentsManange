@@ -296,6 +296,8 @@ struct AttendanceDetails: Decodable, Hashable {
     let note: String?
     let rollCallType: String?
     let rollCallTime: String?
+    let originalStatus: String?
+    let isCustom: FlexibleBool?
 
     enum CodingKeys: String, CodingKey {
         case option, text, reason, note, periods
@@ -308,6 +310,8 @@ struct AttendanceDetails: Decodable, Hashable {
         case displayLabel = "display_label"
         case rollCallType = "roll_call_type"
         case rollCallTime = "roll_call_time"
+        case originalStatus = "original_status"
+        case isCustom = "is_custom"
     }
 }
 
@@ -386,6 +390,16 @@ struct AttendanceRecord: Decodable, Identifiable, Hashable {
     var titleText: String {
         if let name = leaveType?.name, !name.isEmpty { return name }
         if let es = eveningStudyStatus?.name, !es.isEmpty { return es }
+        // 兼容未显式关联请假类型的点名缺勤记录（details.original_status = absent/late/early_leave）
+        if sourceType == "roll_call" {
+            let orig = details?.value?.originalStatus?.trimmingCharacters(in: .whitespacesAndNewlines)
+            switch orig {
+            case "late": return "迟到"
+            case "early_leave": return "早退"
+            case "absent", nil, "": return "旷课"
+            default: break
+            }
+        }
         switch status {
         case "present": return "出勤"
         case "absent": return "缺勤"
@@ -629,6 +643,7 @@ struct DayRecordGroup: Identifiable, Hashable {
             guard let items = grouped[key], let first = items.first else { return nil }
             let allIds = Array(Set(items.flatMap { $0.extractedPeriodIds(classPeriods: classPeriods) })).sorted()
             let preferredSlotName = items.compactMap { item -> String? in
+                if item.details?.value?.isCustom?.value == true { return nil }
                 let name = item.details?.value?.timeSlotName?.trimmingCharacters(in: .whitespacesAndNewlines)
                 return (name?.isEmpty == false) ? name : nil
             }.first

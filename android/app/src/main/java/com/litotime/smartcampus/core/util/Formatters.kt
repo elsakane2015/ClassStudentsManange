@@ -25,6 +25,55 @@ import java.util.Locale
 object PeriodFormatter {
     private val numberedRegex = Regex("^第(\\d+)节$")
 
+    private fun regularSlotPeriodIds(slot: TimeSlot, periods: List<ClassPeriod>): List<Int> {
+        val slotIds = slot.periodIds.distinct().sorted()
+        if (slotIds.isEmpty() || periods.isEmpty()) return emptyList()
+        val regularIdSet = periods.filterNot { it.isEveningStudy }.map { it.id }.toSet()
+        if (regularIdSet.isEmpty()) return emptyList()
+        return slotIds.filter { it in regularIdSet }
+    }
+
+    private fun matchedTimeSlot(
+        normalized: List<Int>,
+        periods: List<ClassPeriod>,
+        timeSlots: List<TimeSlot>
+    ): TimeSlot? {
+        // 1. 优先精确匹配时段配置的完整节次（如全天[1..10] / 上午 / 下午 / 早操 / 晚操 / 夜自习）
+        for (slot in timeSlots) {
+            val slotIds = slot.periodIds.distinct().sorted()
+            if (slotIds.isNotEmpty() && slotIds == normalized) {
+                return slot
+            }
+        }
+        // 2. 兼容「全天」含夜自习但当前记录仅含常规节次（通校生/日考勤，如 [1..9] 匹配 全天[1..10]）
+        for (slot in timeSlots) {
+            val slotIds = slot.periodIds.distinct().sorted()
+            val regularIds = regularSlotPeriodIds(slot, periods)
+            if (regularIds.isNotEmpty() && regularIds != slotIds && regularIds == normalized) {
+                return slot
+            }
+        }
+        return null
+    }
+
+    private fun isPreferredSlotNameCompatible(
+        name: String,
+        normalized: List<Int>,
+        periods: List<ClassPeriod>,
+        timeSlots: List<TimeSlot>
+    ): Boolean {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return false
+        val matchingNamedSlots = timeSlots.filter { it.name.trim() == trimmed }
+        if (matchingNamedSlots.isEmpty()) return true
+        return matchingNamedSlots.any { slot ->
+            val slotIds = slot.periodIds.distinct().sorted()
+            if (slotIds.isNotEmpty() && slotIds == normalized) return@any true
+            val regularIds = regularSlotPeriodIds(slot, periods)
+            regularIds.isNotEmpty() && regularIds == normalized
+        }
+    }
+
     fun formatPeriodNames(
         periodIds: List<Int>,
         periods: List<ClassPeriod>,
@@ -33,12 +82,7 @@ object PeriodFormatter {
         if (periodIds.isEmpty() || periods.isEmpty()) return ""
         val normalized = periodIds.distinct().sorted()
 
-        for (slot in timeSlots) {
-            val slotIds = slot.periodIds.distinct().sorted()
-            if (slotIds.isNotEmpty() && slotIds == normalized) {
-                return slot.name
-            }
-        }
+        matchedTimeSlot(normalized, periods, timeSlots)?.let { return it.name }
 
         val orderedNames = orderedPeriodNames(normalized, periods)
         return mergePeriodNames(orderedNames, separator = "/")
@@ -56,17 +100,13 @@ object PeriodFormatter {
         val orderedNames = orderedPeriodNames(normalized, periods)
         val detail = mergePeriodNames(orderedNames, separator = "/")
 
-        var matchedSlotName: String? = null
-        for (slot in timeSlots) {
-            val slotIds = slot.periodIds.distinct().sorted()
-            if (slotIds.isNotEmpty() && slotIds == normalized) {
-                matchedSlotName = slot.name.trim()
-                break
-            }
-        }
+        var matchedSlotName: String? = matchedTimeSlot(normalized, periods, timeSlots)?.name?.trim()
         if (matchedSlotName.isNullOrBlank()) {
             val cleanPreferred = preferredSlotName?.trim().orEmpty()
-            if (cleanPreferred.isNotEmpty() && cleanPreferred != detail) {
+            if (cleanPreferred.isNotEmpty() &&
+                cleanPreferred != detail &&
+                isPreferredSlotNameCompatible(cleanPreferred, normalized, periods, timeSlots)
+            ) {
                 matchedSlotName = cleanPreferred
             }
         }

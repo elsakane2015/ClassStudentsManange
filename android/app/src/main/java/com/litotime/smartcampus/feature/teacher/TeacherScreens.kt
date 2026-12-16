@@ -1989,11 +1989,11 @@ private fun StudentManualAttendanceSheet(
     var history by remember { mutableStateOf<List<AttendanceRecord>>(emptyList()) }
     var loadingHistory by remember { mutableStateOf(false) }
 
-    val groupedDayRecords = remember(dayRecords, regularPeriods, timeSlots) {
-        DayRecordGroup.build(dayRecords, regularPeriods, timeSlots, groupByDate = false)
+    val groupedDayRecords = remember(dayRecords, classPeriods, timeSlots) {
+        DayRecordGroup.build(dayRecords, classPeriods, timeSlots, groupByDate = false)
     }
-    val groupedHistoryRecords = remember(history, regularPeriods, timeSlots) {
-        DayRecordGroup.build(history, regularPeriods, timeSlots, groupByDate = true)
+    val groupedHistoryRecords = remember(history, classPeriods, timeSlots) {
+        DayRecordGroup.build(history, classPeriods, timeSlots, groupByDate = true)
     }
 
     val occupiedPeriodIds = remember(dayRecords, editingGroup, regularPeriods) {
@@ -4402,8 +4402,8 @@ private data class StatDetailStudentDisplay(
                 if (merged.isNotEmpty()) return merged
             }
             for (candidate in listOf(
-                primary.detailsTimeSlotName,
                 primary.detailsDisplayLabel,
+                if (primary.detailsIsCustom) null else primary.detailsTimeSlotName,
                 primary.detailsOptionLabel,
                 primary.periodNameSnapshot
             )) {

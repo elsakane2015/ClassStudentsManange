@@ -2,6 +2,62 @@ import Foundation
 
 /// 节次智能合并与日期格式化工具（与后端 LeaveRequestController 及 Web 端完全对齐）
 enum PeriodFormatter {
+    private static func regularSlotPeriodIds(for slot: TimeSlot, periods: [ClassPeriod]) -> [Int] {
+        let slotIds = Array(Set(slot.periodIds ?? [])).sorted()
+        guard !slotIds.isEmpty, !periods.isEmpty else { return [] }
+        let regularIdSet = Set(periods.filter { !$0.isEveningStudy }.map(\.id))
+        guard !regularIdSet.isEmpty else { return [] }
+        return slotIds.filter { regularIdSet.contains($0) }
+    }
+
+    private static func matchedTimeSlot(
+        for normalized: [Int],
+        periods: [ClassPeriod],
+        timeSlots: [TimeSlot]
+    ) -> TimeSlot? {
+        // 1. 优先精确匹配时段配置的完整节次（含全天[1..10] / 上午 / 下午 / 早操 / 晚操 / 夜自习）
+        for slot in timeSlots {
+            let slotIds = Array(Set(slot.periodIds ?? [])).sorted()
+            if !slotIds.isEmpty && slotIds == normalized {
+                return slot
+            }
+        }
+        // 2. 兼容「全天」配置包含夜自习但当前记录仅含常规节次（通校生/日考勤场景，如 [1..9] 匹配 全天[1..10]）
+        for slot in timeSlots {
+            let slotIds = Array(Set(slot.periodIds ?? [])).sorted()
+            let regularIds = regularSlotPeriodIds(for: slot, periods: periods)
+            if !regularIds.isEmpty && regularIds != slotIds && regularIds == normalized {
+                return slot
+            }
+        }
+        return nil
+    }
+
+    private static func isPreferredSlotNameCompatible(
+        _ name: String,
+        with normalized: [Int],
+        periods: [ClassPeriod],
+        timeSlots: [TimeSlot]
+    ) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let matchingNamedSlots = timeSlots.filter {
+            $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
+        }
+        // 若本地时段配置中存在同名时段，则必须与当前节次（完整或常规子集）严格一致，避免脏数据把「早操」套到「第2节」上
+        guard !matchingNamedSlots.isEmpty else {
+            return true
+        }
+        return matchingNamedSlots.contains { slot in
+            let slotIds = Array(Set(slot.periodIds ?? [])).sorted()
+            if !slotIds.isEmpty && slotIds == normalized {
+                return true
+            }
+            let regularIds = regularSlotPeriodIds(for: slot, periods: periods)
+            return !regularIds.isEmpty && regularIds == normalized
+        }
+    }
+
     static func formatPeriodNames(
         periodIds: [Int],
         periods: [ClassPeriod],
@@ -11,11 +67,8 @@ enum PeriodFormatter {
 
         let normalized = Array(Set(periodIds)).sorted()
 
-        for slot in timeSlots {
-            let slotIds = Array(Set(slot.periodIds ?? [])).sorted()
-            if !slotIds.isEmpty && slotIds == normalized {
-                return slot.name
-            }
+        if let slot = matchedTimeSlot(for: normalized, periods: periods, timeSlots: timeSlots) {
+            return slot.name
         }
 
         let orderedNames = orderedPeriodNames(for: normalized, periods: periods)
@@ -36,17 +89,15 @@ enum PeriodFormatter {
         let orderedNames = orderedPeriodNames(for: normalized, periods: periods)
         let detail = mergePeriodNames(orderedNames, separator: "/")
 
-        var matchedSlotName: String? = nil
-        for slot in timeSlots {
-            let slotIds = Array(Set(slot.periodIds ?? [])).sorted()
-            if !slotIds.isEmpty && slotIds == normalized {
-                matchedSlotName = slot.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                break
-            }
-        }
+        var matchedSlotName: String? = matchedTimeSlot(for: normalized, periods: periods, timeSlots: timeSlots)?
+            .name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
         if matchedSlotName == nil || matchedSlotName?.isEmpty == true {
             let cleanPreferred = preferredSlotName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !cleanPreferred.isEmpty && cleanPreferred != detail {
+            if !cleanPreferred.isEmpty,
+               cleanPreferred != detail,
+               isPreferredSlotNameCompatible(cleanPreferred, with: normalized, periods: periods, timeSlots: timeSlots) {
                 matchedSlotName = cleanPreferred
             }
         }

@@ -405,129 +405,128 @@ class LeaveRequestController extends Controller
         }
 
         $isCustomSelection = false; // 用户是否自定义选择了节次
-        
-        if ($timeSlotId) {
-            $timeSlot = \App\Models\TimeSlot::find($timeSlotId);
-            if ($timeSlot) {
-                // 检查用户是否自定义选择了节次（与时段默认不同）
-                $defaultPeriodIds = collect($timeSlot->period_ids ?? [])
-                    ->map(fn ($id) => (int) $id)
-                    ->filter(function ($id) use ($student) {
-                        $period = $this->periodService->find($id);
-                        if (!$period || !$period['is_active']) {
-                            return false;
-                        }
-
-                        return $period['audience_scope'] !== 'boarding' || $student->is_boarding;
-                    })
-                    ->unique()
-                    ->values()
-                    ->all();
-                if (!empty($periodIds)) {
-                    // 用户有自定义选择 - 转换为整数并排序后比较
-                    $userPeriods = array_values(array_unique(array_map('intval', $periodIds)));
-                    $defaultPeriods = array_map('intval', $defaultPeriodIds);
-                    sort($userPeriods);
-                    sort($defaultPeriods);
-                    $isCustomSelection = ($userPeriods !== $defaultPeriods);
-                    $periodIds = $userPeriods; // 使用转换后的整数数组
-                    
-                    \Log::info('Leave request period check', [
-                        'user_periods' => $userPeriods,
-                        'default_periods' => $defaultPeriods,
-                        'is_custom' => $isCustomSelection
-                    ]);
-                } else {
-                    // 用户没有自定义选择，使用时段默认节次
-                    $periodIds = $defaultPeriodIds;
-                }
-                
-                $details['time_slot_id'] = $timeSlotId;
-                $details['time_slot_name'] = $timeSlot->name;
-                $details['period_ids'] = $periodIds;
-                
-                // 生成显示标签
-                if ($isCustomSelection && !empty($periodIds)) {
-                    // 从 SystemSetting 获取节次配置（不使用 ClassPeriod 表）
-                    $attendancePeriodsJson = \App\Models\SystemSetting::where('key', 'attendance_periods')->value('value');
-                    $attendancePeriods = [];
-                    if ($attendancePeriodsJson) {
-                        try {
-                            $attendancePeriods = json_decode($attendancePeriodsJson, true) ?: [];
-                        } catch (\Exception $e) {
-                            $attendancePeriods = [];
-                        }
-                    }
-                    
-                    // 将节次配置转换为 id => name 映射
-                    $periodMap = collect($attendancePeriods)->keyBy('id');
-                    
-                    // 获取选中节次的名称列表
-                    $selectedPeriodNames = [];
-                    foreach ($periodIds as $periodId) {
-                        if (isset($periodMap[$periodId])) {
-                            $selectedPeriodNames[] = $periodMap[$periodId]['name'];
-                        }
-                    }
-                    
-                    // 生成显示标签
-                    $displayLabel = $this->generatePeriodDisplayLabel($selectedPeriodNames);
-                    $details['display_label'] = $displayLabel;
-                    $details['option_periods'] = count($periodIds);
-                    
-                    \Log::info('Custom selection display_label generated', [
-                        'display_label' => $displayLabel,
-                        'period_count' => count($periodIds),
-                        'period_names' => $selectedPeriodNames
-                    ]);
-                } else {
-                    // 使用时段默认名称
-                    $details['display_label'] = $timeSlot->name;
-                    $details['option_periods'] = count($periodIds);
-                }
-            }
-        }
-        
-        // 处理文本输入类型的节次选择（无 time_slot_id 但有 sessions）
-        if (empty($timeSlotId) && !empty($request->sessions)) {
-            $periodIds = collect($request->sessions)
+        $effectiveSlotPeriodsResolver = function (\App\Models\TimeSlot $slot) use ($student): array {
+            $ids = collect($slot->period_ids ?? [])
                 ->map(fn ($id) => (int) $id)
-                ->filter(fn ($id) => $id > 0)
+                ->filter(function ($id) use ($student) {
+                    $period = $this->periodService->find($id);
+                    if (!$period || !$period['is_active']) {
+                        return false;
+                    }
+
+                    return $period['audience_scope'] !== 'boarding' || $student->is_boarding;
+                })
                 ->unique()
                 ->values()
                 ->all();
-            $details['period_ids'] = $periodIds;
-            
-            // 获取节次名称
-            $attendancePeriodsJson = \App\Models\SystemSetting::where('key', 'attendance_periods')->value('value');
-            $attendancePeriods = $attendancePeriodsJson ? json_decode($attendancePeriodsJson, true) : [];
-            $periodMap = collect($attendancePeriods)->keyBy('id');
-            
-            $periodNames = [];
-            foreach ($periodIds as $periodId) {
-                if (isset($periodMap[$periodId])) {
-                    $periodNames[] = $periodMap[$periodId]['name'];
+            sort($ids);
+            return $ids;
+        };
+
+        $matchedTimeSlot = null;
+        if ($timeSlotId) {
+            $timeSlot = \App\Models\TimeSlot::find($timeSlotId);
+            if ($timeSlot) {
+                $defaultPeriods = $effectiveSlotPeriodsResolver($timeSlot);
+                if (!empty($periodIds)) {
+                    $userPeriods = array_values(array_unique(array_map('intval', $periodIds)));
+                    sort($userPeriods);
+                    $periodIds = $userPeriods;
+
+                    if ($userPeriods === $defaultPeriods) {
+                        $matchedTimeSlot = $timeSlot;
+                        $isCustomSelection = false;
+                    } else {
+                        // 用户修改了节次：优先检查是否恰好等于本校另一个活跃时段（如把默认「早操」改选为「上午」或「全天」）
+                        $candidateSlots = \App\Models\TimeSlot::where('school_id', $student->school_id)
+                            ->where('is_active', true)
+                            ->orderBy('sort_order')
+                            ->orderBy('id')
+                            ->get();
+                        foreach ($candidateSlots as $candSlot) {
+                            if ($effectiveSlotPeriodsResolver($candSlot) === $userPeriods) {
+                                $matchedTimeSlot = $candSlot;
+                                break;
+                            }
+                        }
+                        $isCustomSelection = ($matchedTimeSlot === null);
+                    }
+
+                    \Log::info('Leave request period check', [
+                        'user_periods' => $userPeriods,
+                        'default_periods' => $defaultPeriods,
+                        'matched_slot_id' => $matchedTimeSlot?->id,
+                        'is_custom' => $isCustomSelection,
+                    ]);
+                } else {
+                    // 用户没有自定义选择，使用时段默认节次
+                    $periodIds = $defaultPeriods;
+                    $matchedTimeSlot = $timeSlot;
+                    $isCustomSelection = false;
                 }
             }
-            $details['period_names'] = $periodNames;
-            $details['option_periods'] = count($periodIds);
-            
-            // 生成显示标签：结合文本（如果有）和节次名称
-            $periodLabel = !empty($periodNames) ? $this->generatePeriodDisplayLabel($periodNames) : '';
-            if (!empty($details['text'])) {
-                // 文本 + 节次
-                $details['display_label'] = $details['text'] . ($periodLabel ? ' (' . $periodLabel . ')' : '');
-            } elseif ($periodLabel) {
-                // 只有节次
-                $details['display_label'] = $periodLabel;
+        } elseif (!empty($periodIds) && empty($details['text'])) {
+            $userPeriods = array_values(array_unique(array_map('intval', $periodIds)));
+            sort($userPeriods);
+            $periodIds = $userPeriods;
+
+            // 客户端未传 time_slot_id 但传了 sessions：尝试匹配本校完全一致的活跃时段
+            $candidateSlots = \App\Models\TimeSlot::where('school_id', $student->school_id)
+                ->where('is_active', true)
+                ->orderBy('sort_order')
+                ->orderBy('id')
+                ->get();
+            foreach ($candidateSlots as $candSlot) {
+                if ($effectiveSlotPeriodsResolver($candSlot) === $userPeriods) {
+                    $matchedTimeSlot = $candSlot;
+                    break;
+                }
             }
-            
-            \Log::info('Text input type with periods', [
-                'text' => $details['text'] ?? 'NOT SET',
-                'period_ids' => $periodIds,
-                'period_names' => $periodNames,
-                'display_label' => $details['display_label'] ?? 'NOT SET'
-            ]);
+            $isCustomSelection = ($matchedTimeSlot === null);
+        } elseif (!empty($periodIds)) {
+            $isCustomSelection = true;
+        }
+
+        if (!empty($periodIds)) {
+            $attendancePeriodsJson = \App\Models\SystemSetting::where('key', 'attendance_periods')->value('value');
+            $attendancePeriods = [];
+            if ($attendancePeriodsJson) {
+                try {
+                    $attendancePeriods = json_decode($attendancePeriodsJson, true) ?: [];
+                } catch (\Exception $e) {
+                    $attendancePeriods = [];
+                }
+            }
+            $periodMap = collect($attendancePeriods)->keyBy('id');
+
+            // 保持配置中的自然节次顺序（如 早读、早操、第1-6节、晚操、夜自习）
+            $orderedPeriodNames = [];
+            $periodIdSet = array_flip($periodIds);
+            foreach ($attendancePeriods as $pCfg) {
+                $pid = isset($pCfg['id']) ? (int) $pCfg['id'] : null;
+                if ($pid !== null && isset($periodIdSet[$pid]) && !empty($pCfg['name'])) {
+                    $orderedPeriodNames[] = $pCfg['name'];
+                }
+            }
+            if (empty($orderedPeriodNames)) {
+                foreach ($periodIds as $pid) {
+                    if (isset($periodMap[$pid]['name'])) {
+                        $orderedPeriodNames[] = $periodMap[$pid]['name'];
+                    }
+                }
+            }
+
+            $periodDisplayLabel = !empty($orderedPeriodNames)
+                ? $this->generatePeriodDisplayLabel($orderedPeriodNames)
+                : '';
+
+            $details = self::normalizePeriodSlotDetails(
+                $details,
+                $periodIds,
+                $matchedTimeSlot ? ['id' => (int) $matchedTimeSlot->id, 'name' => (string) $matchedTimeSlot->name] : null,
+                $orderedPeriodNames,
+                $periodDisplayLabel
+            );
         }
 
         $selectedPeriods = collect($periodIds)->map(fn ($id) => $this->periodService->find((int) $id));
@@ -1385,14 +1384,72 @@ class LeaveRequestController extends Controller
     }
 
     /**
+     * Normalize period/time-slot metadata on details when storing a leave request.
+     * Clears stale time_slot_id/time_slot_name/option/option_label whenever the user selected custom periods
+     * that do not match any active time slot (preventing e.g. "早操" from polluting a "第2节" leave).
+     */
+    public static function normalizePeriodSlotDetails(
+        array $details,
+        array $periodIds,
+        ?array $matchedSlot,
+        array $orderedPeriodNames,
+        string $periodDisplayLabel
+    ): array {
+        $details['period_ids'] = array_values(array_unique(array_map('intval', $periodIds)));
+        $details['period_names'] = array_values($orderedPeriodNames);
+        $details['option_periods'] = count($details['period_ids']);
+
+        $hasText = isset($details['text']) && is_string($details['text']) && trim($details['text']) !== '';
+
+        if ($matchedSlot !== null && !$hasText) {
+            $slotId = (int) $matchedSlot['id'];
+            $slotName = (string) $matchedSlot['name'];
+            $details['time_slot_id'] = $slotId;
+            $details['time_slot_name'] = $slotName;
+            $details['option'] = 'time_slot_' . $slotId;
+            $details['option_label'] = $slotName;
+            $details['display_label'] = $slotName;
+            $details['is_custom'] = false;
+            return $details;
+        }
+
+        // 自定义节次或文本型自定义选择：彻底清除过期的时段绑定，防止残留默认时段名（如「早操」）污染展示
+        unset($details['time_slot_id'], $details['time_slot_name'], $details['option_label']);
+        if (isset($details['option']) && preg_match('/^time_slot_\d+$/', (string) $details['option'])) {
+            unset($details['option']);
+        }
+        $details['is_custom'] = true;
+
+        if ($hasText) {
+            $text = trim((string) $details['text']);
+            $details['display_label'] = $periodDisplayLabel !== ''
+                ? "{$text} ({$periodDisplayLabel})"
+                : $text;
+        } elseif ($periodDisplayLabel !== '') {
+            $details['display_label'] = $periodDisplayLabel;
+        }
+
+        return $details;
+    }
+
+    /**
      * Get option label from leave type config
      */
     protected function getOptionLabel($record)
     {
         $details = is_array($record->details) ? $record->details : (is_string($record->details) ? json_decode($record->details, true) : []);
         
-        // 优先使用 time_slot_name（新的时段选择方式）
-        if (isset($details['time_slot_name'])) {
+        // 优先使用显式 display_label（自定义节次如「第2节」优先于可能残留的 time_slot_name）
+        if (!empty($details['display_label'])) {
+            return $details['display_label'];
+        }
+
+        if (!empty($details['period_names']) && is_array($details['period_names'])) {
+            return $this->generatePeriodDisplayLabel($details['period_names']);
+        }
+
+        // 其次使用非自定义的 time_slot_name
+        if (!empty($details['time_slot_name']) && empty($details['is_custom'])) {
             return $details['time_slot_name'];
         }
         

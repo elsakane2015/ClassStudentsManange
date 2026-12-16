@@ -1007,10 +1007,20 @@ fun LeaveRequestFormScreen(user: User) {
                                 FilterChip(
                                     selected = p.id in selectedPeriodIds,
                                     onClick = {
-                                        selectedPeriodIds = if (p.id in selectedPeriodIds) {
+                                        val nextIds = if (p.id in selectedPeriodIds) {
                                             selectedPeriodIds - p.id
                                         } else {
                                             selectedPeriodIds + p.id
+                                        }
+                                        selectedPeriodIds = nextIds
+                                        val validIds = selectablePeriods.map { it.id }.toSet()
+                                        selectedSlotId = if (nextIds.isEmpty()) {
+                                            null
+                                        } else {
+                                            timeSlots.firstOrNull { slot ->
+                                                val slotSet = slot.periodIds.filter { it in validIds }.toSet()
+                                                slotSet.isNotEmpty() && slotSet == nextIds
+                                            }?.id
                                         }
                                     },
                                     label = { Text(p.name) }
@@ -1154,12 +1164,21 @@ fun LeaveRequestFormScreen(user: User) {
                         val trimmedCustomText = customDetailText.trim()
                         val effectiveReason = trimmedReason.ifEmpty { trimmedCustomText }
                         val effectiveDetailText = trimmedCustomText.ifEmpty { trimmedReason }
+                        val validIds = selectablePeriods.map { it.id }.toSet()
+                        val effectiveSlotId = if (selectedPeriodIds.isEmpty()) {
+                            selectedSlotId
+                        } else {
+                            timeSlots.firstOrNull { slot ->
+                                val slotSet = slot.periodIds.filter { it in validIds }.toSet()
+                                slotSet.isNotEmpty() && slotSet == selectedPeriodIds
+                            }?.id
+                        }
                         val payload = buildJsonObject {
                             put("type", selectedSlug)
                             put("start_date", startDate.format(SCDateFormatter.yyyyMMdd))
                             put("end_date", endDate.format(SCDateFormatter.yyyyMMdd))
                             put("reason", effectiveReason)
-                            selectedSlotId?.let { put("time_slot_id", it) }
+                            effectiveSlotId?.let { put("time_slot_id", it) }
                             if (selectedPeriodIds.isNotEmpty()) {
                                 put("sessions", JsonArray(selectedPeriodIds.sorted().map { JsonPrimitive(it) }))
                             }
@@ -1169,12 +1188,17 @@ fun LeaveRequestFormScreen(user: User) {
                             if (selectedOptionKey == "am" || selectedOptionKey == "pm") {
                                 put("half_day", selectedOptionKey)
                             }
-                            val hasDetails = selectedOptionKey.isNotBlank() ||
+                            val effectiveOptionKey = if (selectedOptionKey.startsWith("time_slot_") && effectiveSlotId == null && selectedPeriodIds.isNotEmpty()) {
+                                ""
+                            } else {
+                                selectedOptionKey
+                            }
+                            val hasDetails = effectiveOptionKey.isNotBlank() ||
                                 selectedType?.inputType == "time" ||
                                 (selectedType?.inputType == "text" && effectiveDetailText.isNotEmpty())
                             if (hasDetails) {
                                 put("details", buildJsonObject {
-                                    if (selectedOptionKey.isNotBlank()) put("option", selectedOptionKey)
+                                    if (effectiveOptionKey.isNotBlank()) put("option", effectiveOptionKey)
                                     if (selectedType?.inputType == "time") put("time", timeInputText.trim())
                                     if (selectedType?.inputType == "text" && effectiveDetailText.isNotEmpty()) put("text", effectiveDetailText)
                                 })

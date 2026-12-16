@@ -2,6 +2,7 @@
 
 namespace Tests\Unit;
 
+use App\Http\Controllers\Api\LeaveRequestController;
 use App\Http\Controllers\Api\RollCallController;
 use App\Http\Controllers\Api\RollCallTypeController;
 use App\Models\AttendanceRecord;
@@ -427,5 +428,51 @@ class RollCallSyncTest extends TestCase
             'leave_detail' => null,
             'leave_status' => null,
         ], RollCallController::resolveSyncedRecordMutation($pendingOnLeaveCompleted, 'in_progress', null));
+    }
+
+    public function test_normalize_period_slot_details_clears_stale_morning_exercise_slot_on_custom_period(): void
+    {
+        // 还原雷珊真实场景：前端默认带了「早操(time_slot_1)」，用户改选自定义「第2节(id=4)」
+        $staleInput = [
+            'option' => 'time_slot_1',
+            'option_label' => '早操',
+            'time_slot_id' => 1,
+            'time_slot_name' => '早操',
+            'display_label' => '早操',
+        ];
+
+        $customResult = LeaveRequestController::normalizePeriodSlotDetails(
+            $staleInput,
+            [4],
+            null,
+            ['第2节'],
+            '第2节'
+        );
+
+        $this->assertTrue($customResult['is_custom']);
+        $this->assertSame('第2节', $customResult['display_label']);
+        $this->assertSame([4], $customResult['period_ids']);
+        $this->assertSame(['第2节'], $customResult['period_names']);
+        $this->assertSame(1, $customResult['option_periods']);
+        $this->assertArrayNotHasKey('time_slot_id', $customResult);
+        $this->assertArrayNotHasKey('time_slot_name', $customResult);
+        $this->assertArrayNotHasKey('option', $customResult);
+        $this->assertArrayNotHasKey('option_label', $customResult);
+
+        // 严格匹配到另一时段（如「上午」[1..5]）时自动更新为正确时段名
+        $matchedSlotResult = LeaveRequestController::normalizePeriodSlotDetails(
+            $staleInput,
+            [1, 2, 3, 4, 5],
+            ['id' => 2, 'name' => '上午'],
+            ['早读', '早操', '第1节', '第2节', '第3节'],
+            '早读、早操、第1-3节'
+        );
+
+        $this->assertFalse($matchedSlotResult['is_custom']);
+        $this->assertSame(2, $matchedSlotResult['time_slot_id']);
+        $this->assertSame('上午', $matchedSlotResult['time_slot_name']);
+        $this->assertSame('time_slot_2', $matchedSlotResult['option']);
+        $this->assertSame('上午', $matchedSlotResult['option_label']);
+        $this->assertSame('上午', $matchedSlotResult['display_label']);
     }
 }
