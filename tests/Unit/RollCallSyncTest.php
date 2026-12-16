@@ -5,10 +5,12 @@ namespace Tests\Unit;
 use App\Http\Controllers\Api\RollCallController;
 use App\Http\Controllers\Api\RollCallTypeController;
 use App\Models\AttendanceRecord;
+use App\Models\LeaveType;
 use App\Models\RollCall;
 use App\Models\RollCallAdmin;
 use App\Models\RollCallRecord;
 use App\Models\RollCallType;
+use App\Services\RollCallAttendanceSyncService;
 use Carbon\Carbon;
 use PHPUnit\Framework\TestCase;
 
@@ -292,5 +294,138 @@ class RollCallSyncTest extends TestCase
         $teacherCourseRollCall = new RollCall();
         $teacherCourseRollCall->setRawAttributes(['id' => 502, 'class_id' => 5, 'created_by' => 1, 'roll_call_type_id' => 301], true);
         $this->assertFalse(RollCallController::canStudentManageOwnCourseRollCall($classAdmin, $teacherCourseRollCall, $oneOffType));
+    }
+
+    public function test_format_leave_detail_prioritizes_display_label_and_period_names_over_stale_time_slot_name(): void
+    {
+        $sickLeave = new LeaveType();
+        $sickLeave->setRawAttributes(['id' => 2, 'name' => '病假', 'slug' => 'sick'], true);
+
+        $record = new AttendanceRecord();
+        $record->setRawAttributes([
+            'leave_type_id' => 2,
+            'reason' => '肚子疼',
+        ], true);
+        $record->setRelation('leaveType', $sickLeave);
+
+        // 还原真实线上场景：学生请第1节但 details 中残留 time_slot_name = "早操"
+        $detailsWithStaleSlot = [
+            'display_label' => '第1节',
+            'period_names' => ['第1节'],
+            'time_slot_name' => '早操',
+            'option_label' => '早操',
+        ];
+        $this->assertSame(
+            '病假(第1节) - 肚子疼',
+            RollCallAttendanceSyncService::formatLeaveDetail($record, $detailsWithStaleSlot, false)
+        );
+        $this->assertSame(
+            '病假(待审批·第1节) - 肚子疼',
+            RollCallAttendanceSyncService::formatLeaveDetail($record, $detailsWithStaleSlot, true)
+        );
+
+        // 无 display_label 时优先 period_names 而非残留 time_slot_name
+        $detailsWithoutDisplayLabel = [
+            'period_names' => ['第1节', '第2节'],
+            'time_slot_name' => '早操',
+        ];
+        $this->assertSame(
+            '病假(第1节、第2节) - 肚子疼',
+            RollCallAttendanceSyncService::formatLeaveDetail($record, $detailsWithoutDisplayLabel, false)
+        );
+    }
+
+    public function test_build_roll_call_pending_payload_and_restore_attributes_round_trip(): void
+    {
+        $rollCallAbsence = new AttendanceRecord();
+        $rollCallAbsence->setRawAttributes([
+            'source_type' => 'roll_call',
+            'source_id' => 313,
+            'status' => 'leave',
+            'leave_type_id' => 11,
+            'details' => json_encode([
+                'roll_call_type' => '第1节点名',
+                'roll_call_time' => '08:48',
+                'original_status' => 'absent',
+                'roll_call_record_id' => 11823,
+                'period_index' => 1,
+                'total_periods' => 1,
+            ], JSON_UNESCAPED_UNICODE),
+        ], true);
+
+        $rcp = RollCallAttendanceSyncService::buildRollCallPendingPayloadFromAttendance($rollCallAbsence);
+        $this->assertSame([
+            'roll_call_type' => '第1节点名',
+            'roll_call_time' => '08:48',
+            'roll_call_id' => 313,
+            'leave_type_id' => 11,
+            'roll_call_record_id' => 11823,
+            'original_status' => 'leave',
+            'period_index' => 1,
+            'total_periods' => 1,
+        ], $rcp);
+
+        $restored = RollCallAttendanceSyncService::buildRestoredRollCallAttendanceUpdate($rcp, [
+            'rejection_reason' => '未提交假条证明',
+        ]);
+        $this->assertSame('roll_call', $restored['source_type']);
+        $this->assertSame(313, $restored['source_id']);
+        $this->assertFalse($restored['is_self_applied']);
+        $this->assertNull($restored['approval_status']);
+        $this->assertSame(11, $restored['leave_type_id']);
+        $this->assertSame('leave', $restored['status']);
+        $this->assertSame('未提交假条证明', $restored['rejection_reason']);
+        $this->assertSame(11823, $restored['details']['roll_call_record_id']);
+        $this->assertSame(1, $restored['details']['period_index']);
+        $this->assertSame(1, $restored['details']['total_periods']);
+    }
+
+    public function test_completed_absent_record_syncs_to_pending_leave_and_reverts_to_absent_when_pending_leave_disappears(): void
+    {
+        $absentRecord = $this->makeRollCallRecord([
+            'status' => 'absent',
+            'leave_type_id' => null,
+            'leave_detail' => null,
+            'leave_status' => null,
+            'marked_at' => null,
+            'updated_at' => '2026-12-16 08:49:48',
+        ]);
+
+        $pendingLeaveInfo = [
+            'leave_type_id' => 2,
+            'detail' => '病假(待审批·第1节) - 肚子疼',
+            'status' => 'pending_leave',
+            'updated_at' => Carbon::parse('2026-12-16 08:52:00', 'Asia/Shanghai'),
+        ];
+
+        $this->assertSame([
+            'status' => 'on_leave',
+            'leave_type_id' => 2,
+            'leave_detail' => '病假(待审批·第1节) - 肚子疼',
+            'leave_status' => 'pending_leave',
+        ], RollCallController::resolveSyncedRecordMutation($absentRecord, 'completed', $pendingLeaveInfo));
+
+        $pendingOnLeaveCompleted = $this->makeRollCallRecord([
+            'status' => 'on_leave',
+            'leave_type_id' => 2,
+            'leave_detail' => '病假(待审批·第1节) - 肚子疼',
+            'leave_status' => 'pending_leave',
+            'marked_at' => null,
+        ]);
+
+        // 待审批补请假消失（被驳回/删除）且学生从未打卡：已完成点名回退为 absent，进行中点名回退为 pending
+        $this->assertSame([
+            'status' => 'absent',
+            'leave_type_id' => null,
+            'leave_detail' => null,
+            'leave_status' => null,
+        ], RollCallController::resolveSyncedRecordMutation($pendingOnLeaveCompleted, 'completed', null));
+
+        $this->assertSame([
+            'status' => 'pending',
+            'leave_type_id' => null,
+            'leave_detail' => null,
+            'leave_status' => null,
+        ], RollCallController::resolveSyncedRecordMutation($pendingOnLeaveCompleted, 'in_progress', null));
     }
 }

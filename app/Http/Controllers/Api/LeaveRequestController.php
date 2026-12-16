@@ -638,9 +638,35 @@ class LeaveRequestController extends Controller
             }
 
             if ($replacementRecords->isNotEmpty()) {
-                AttendanceRecord::withoutGlobalScope('day_attendance')
-                    ->whereIn('id', $replacementRecords->pluck('id'))
-                    ->delete();
+                $replaceIdsToDelete = [];
+                foreach ($replacementRecords as $oldItem) {
+                    $oldDetails = is_array($oldItem->details)
+                        ? $oldItem->details
+                        : (json_decode($oldItem->details ?? '{}', true) ?? []);
+                    $oldRcp = $oldDetails['roll_call_pending'] ?? null;
+
+                    if ($oldRcp) {
+                        // 若旧待审批请假是由点名缺课转化而来，编辑替换前先还原回点名缺课并重置点名状态；
+                        // 若新提交仍包含该节次，下方循环会再次将其原位升级为待审批请假并保留 roll_call_pending；
+                        // 若新提交改为其他节次，原节次准确保留为点名缺课，防止借“编辑改节次”消除旷课。
+                        $oldItem->update(RollCallAttendanceSyncService::buildRestoredRollCallAttendanceUpdate($oldRcp, [
+                            'leave_batch_id' => null,
+                            'reason'         => null,
+                            'images'         => null,
+                        ]));
+                        $this->rollCallAttendanceSync->revertPendingLeaveOnRejection($oldItem, $oldRcp, $oldDetails);
+                    } else {
+                        if ($oldItem->scene !== 'evening_study') {
+                            $this->rollCallAttendanceSync->revertPendingLeaveOnRejection($oldItem, null, $oldDetails);
+                        }
+                        $replaceIdsToDelete[] = $oldItem->id;
+                    }
+                }
+                if (!empty($replaceIdsToDelete)) {
+                    AttendanceRecord::withoutGlobalScope('day_attendance')
+                        ->whereIn('id', $replaceIdsToDelete)
+                        ->delete();
+                }
             }
 
             while ($start->lte($end)) {
@@ -671,30 +697,79 @@ class LeaveRequestController extends Controller
                             $recordDetails['request_period_ids'] = array_values(array_map('intval', $periodIds));
                         }
 
-                        $record = AttendanceRecord::withoutGlobalScope('day_attendance')->create([
-                            'student_id' => $student->id,
-                            'school_id' => $student->school_id,
-                            'class_id' => $student->class_id,
-                            'date' => $start->toDateString(),
-                            'period_id' => $periodId,
-                            'status' => $isEveningPeriod ? $defaultEveningStatus->base_status : 'leave',
-                            'leave_type_id' => $leaveType?->id,
-                            'leave_batch_id' => $leaveBatchId, // 关联同一次申请
-                            'details' => !empty($recordDetails) ? $recordDetails : null,
-                            'images' => !empty($images) ? $images : null,
-                            'is_self_applied' => true,
-                            'approval_status' => 'pending',
-                            'reason' => $resolvedReason,
-                            'source_type' => 'self_applied',
-                            'scene' => $period['scene'],
-                            'counts_in_day_stats' => $period['counts_in_day_stats'],
-                            'period_name_snapshot' => $period['name'],
-                            'requested_evening_status_id' => $isEveningPeriod ? $requestedEveningStatus?->id : null,
-                            'requested_status_name_snapshot' => $isEveningPeriod ? $requestedEveningStatus?->name : null,
-                            'evening_study_status_id' => $isEveningPeriod ? $defaultEveningStatus?->id : null,
-                            'status_name_snapshot' => $isEveningPeriod ? $defaultEveningStatus?->name : null,
-                            'destination' => $isEveningPeriod ? $request->destination : null,
-                        ]);
+                        // 若该节次已被点名记为缺课（source_type = 'roll_call'），允许学生提交补请假：
+                        // 将原记录原位升级为待审批自主请假并在 details.roll_call_pending 中保留原点名信息，避免撞唯一约束 409 且支持驳回/撤销精准还原
+                        $existingRollCallAbsence = !$isEveningPeriod
+                            ? AttendanceRecord::withoutGlobalScope('day_attendance')
+                                ->where('student_id', $student->id)
+                                ->whereDate('date', $start->toDateString())
+                                ->where('period_id', $periodId)
+                                ->where('source_type', 'roll_call')
+                                ->where(function ($q) {
+                                    $q->whereNull('approval_status')
+                                      ->orWhere('is_self_applied', false);
+                                })
+                                ->lockForUpdate()
+                                ->first()
+                            : null;
+
+                        if ($existingRollCallAbsence) {
+                            $recordDetails['roll_call_pending'] = RollCallAttendanceSyncService::buildRollCallPendingPayloadFromAttendance($existingRollCallAbsence);
+                            $existingRollCallAbsence->update([
+                                'school_id' => $student->school_id,
+                                'class_id' => $student->class_id,
+                                'status' => 'leave',
+                                'leave_type_id' => $leaveType?->id,
+                                'leave_batch_id' => $leaveBatchId,
+                                'details' => !empty($recordDetails) ? $recordDetails : null,
+                                'images' => !empty($images) ? $images : null,
+                                'is_self_applied' => true,
+                                'approval_status' => 'pending',
+                                'approver_id' => null,
+                                'approved_at' => null,
+                                'rejection_reason' => null,
+                                'reason' => $resolvedReason,
+                                'source_type' => 'self_applied',
+                                'source_id' => null,
+                                'scene' => $period['scene'],
+                                'counts_in_day_stats' => $period['counts_in_day_stats'],
+                                'period_name_snapshot' => $period['name'],
+                                'requested_evening_status_id' => null,
+                                'requested_status_name_snapshot' => null,
+                                'evening_study_status_id' => null,
+                                'status_name_snapshot' => null,
+                                'destination' => null,
+                            ]);
+                            $record = $existingRollCallAbsence->fresh();
+                        } else {
+                            $record = AttendanceRecord::withoutGlobalScope('day_attendance')->create([
+                                'student_id' => $student->id,
+                                'school_id' => $student->school_id,
+                                'class_id' => $student->class_id,
+                                'date' => $start->toDateString(),
+                                'period_id' => $periodId,
+                                'status' => $isEveningPeriod ? $defaultEveningStatus->base_status : 'leave',
+                                'leave_type_id' => $leaveType?->id,
+                                'leave_batch_id' => $leaveBatchId, // 关联同一次申请
+                                'details' => !empty($recordDetails) ? $recordDetails : null,
+                                'images' => !empty($images) ? $images : null,
+                                'is_self_applied' => true,
+                                'approval_status' => 'pending',
+                                'reason' => $resolvedReason,
+                                'source_type' => 'self_applied',
+                                'scene' => $period['scene'],
+                                'counts_in_day_stats' => $period['counts_in_day_stats'],
+                                'period_name_snapshot' => $period['name'],
+                                'requested_evening_status_id' => $isEveningPeriod ? $requestedEveningStatus?->id : null,
+                                'requested_status_name_snapshot' => $isEveningPeriod ? $requestedEveningStatus?->name : null,
+                                'evening_study_status_id' => $isEveningPeriod ? $defaultEveningStatus?->id : null,
+                                'status_name_snapshot' => $isEveningPeriod ? $defaultEveningStatus?->name : null,
+                                'destination' => $isEveningPeriod ? $request->destination : null,
+                            ]);
+                        }
+                        if (!$isEveningPeriod) {
+                            $this->rollCallAttendanceSync->syncPendingLeaveToRollCalls($record);
+                        }
                         $createdRecords[] = $record;
                     }
                 } else {
@@ -715,6 +790,7 @@ class LeaveRequestController extends Controller
                         'reason' => $resolvedReason,
                         'source_type' => 'self_applied',
                     ]);
+                    $this->rollCallAttendanceSync->syncPendingLeaveToRollCalls($record);
                     $createdRecords[] = $record;
                 }
                 $start->addDay();
@@ -1061,46 +1137,14 @@ class LeaveRequestController extends Controller
 
                 if ($rcp) {
                     // 有点名记录：驳回后自动转为点名旷课
-                    $rollCallDetails = [
-                        'roll_call_type'      => $rcp['roll_call_type'],
-                        'roll_call_time'      => $rcp['roll_call_time'],
-                        'original_status'     => 'absent',
-                        'roll_call_record_id' => $rcp['roll_call_record_id'] ?? null,
-                    ];
-                    if (isset($rcp['period_index'])) {
-                        $rollCallDetails['period_index'] = $rcp['period_index'];
-                        $rollCallDetails['total_periods'] = $rcp['total_periods'];
-                    }
-                    $r->update([
-                        'source_type'      => 'roll_call',
-                        'source_id'        => $rcp['roll_call_id'],
-                        'is_self_applied'  => false,
-                        'approval_status'  => null,
-                        'leave_type_id'    => $rcp['leave_type_id'],
-                        'status'           => 'leave',
+                    $r->update(RollCallAttendanceSyncService::buildRestoredRollCallAttendanceUpdate($rcp, [
                         'approver_id'      => $user->id,
                         'approved_at'      => now(),
                         'rejection_reason' => $request->input('reason'),
-                        'details'          => $rollCallDetails,
-                    ]);
+                    ]));
 
                     // 若点名记录此前因待审批假条锁定为 on_leave (pending_leave)，驳回后同步转回缺勤并重算请假数
-                    if (!empty($rcp['roll_call_record_id'])) {
-                        $rcRec = \App\Models\RollCallRecord::find((int) $rcp['roll_call_record_id']);
-                        if ($rcRec && $rcRec->status === 'on_leave' && $rcRec->leave_status === 'pending_leave') {
-                            $rcRec->update([
-                                'status' => 'absent',
-                                'leave_type_id' => null,
-                                'leave_detail' => null,
-                                'leave_status' => null,
-                            ]);
-                            \App\Models\RollCall::where('id', $rcRec->roll_call_id)->update([
-                                'on_leave_count' => \App\Models\RollCallRecord::where('roll_call_id', $rcRec->roll_call_id)
-                                    ->where('status', 'on_leave')
-                                    ->count(),
-                            ]);
-                        }
-                    }
+                    $this->rollCallAttendanceSync->revertPendingLeaveOnRejection($r, $rcp, $details);
                 } else {
                     $r->update([
                         'approval_status'  => 'rejected',
@@ -1108,6 +1152,9 @@ class LeaveRequestController extends Controller
                         'approved_at'      => now(),
                         'rejection_reason' => $request->input('reason'),
                     ]);
+                    if ($r->scene !== 'evening_study') {
+                        $this->rollCallAttendanceSync->revertPendingLeaveOnRejection($r, null, $details);
+                    }
                 }
             }
 
@@ -1220,12 +1267,40 @@ class LeaveRequestController extends Controller
                 }
             }
 
-            $ids = $query->lockForUpdate()->pluck('id');
-            if ($ids->isEmpty()) {
+            $recordsToCancel = $query->lockForUpdate()->get();
+            if ($recordsToCancel->isEmpty()) {
                 return ['deleted_count' => 0, 'deleted_ids' => [], 'remaining_pending' => 0];
             }
 
-            $deleted = AttendanceRecord::withoutGlobalScope('day_attendance')->whereIn('id', $ids)->delete();
+            $ids = $recordsToCancel->pluck('id');
+            $idsToDelete = [];
+            $handledCount = 0;
+
+            foreach ($recordsToCancel as $item) {
+                $itemDetails = is_array($item->details) ? $item->details : (json_decode($item->details ?? '{}', true) ?? []);
+                $rcp = $itemDetails['roll_call_pending'] ?? null;
+
+                // 若该待审批请假是由点名缺课转化而来，学生撤销时必须还原回原点名缺课，防止借“先补请假再撤销”消除旷课
+                if ($rcp && $user->role === 'student') {
+                    $item->update(RollCallAttendanceSyncService::buildRestoredRollCallAttendanceUpdate($rcp, [
+                        'leave_batch_id' => null,
+                        'reason'         => null,
+                        'images'         => null,
+                    ]));
+                    $this->rollCallAttendanceSync->revertPendingLeaveOnRejection($item, $rcp, $itemDetails);
+                    $handledCount++;
+                } else {
+                    if ($item->approval_status === 'pending' && $item->scene !== 'evening_study') {
+                        $this->rollCallAttendanceSync->revertPendingLeaveOnRejection($item, $rcp, $itemDetails);
+                    }
+                    $idsToDelete[] = $item->id;
+                }
+            }
+
+            $deleted = $handledCount;
+            if (!empty($idsToDelete)) {
+                $deleted += AttendanceRecord::withoutGlobalScope('day_attendance')->whereIn('id', $idsToDelete)->delete();
+            }
 
             $remainingPending = AttendanceRecord::withoutGlobalScope('day_attendance')
                 ->when($record->leave_batch_id,

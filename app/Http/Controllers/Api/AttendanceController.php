@@ -3123,7 +3123,7 @@ class AttendanceController extends Controller
         }
     }
 
-    public function store(Request $request)
+    public function store(Request $request, RollCallAttendanceSyncService $rollCallAttendanceSync)
     {
         // Teacher/Admin manually adding a record (e.g., Late, Absent)
         $user = $request->user();
@@ -3133,27 +3133,30 @@ class AttendanceController extends Controller
             'student_id' => 'required|exists:students,id',
             'date' => 'required|date',
             'period_id' => 'nullable|integer',
-            'status' => 'required|in:present,absent,late,excused,early_leave',
+            'status' => 'required|in:present,absent,late,excused,early_leave,leave',
+            'leave_type_id' => 'nullable|exists:leave_types,id',
             'note' => 'nullable|string',
             'informed_parent' => 'boolean'
         ]);
         
         // TODO: Validate teacher owns student's class
-        
+        $student = \App\Models\Student::find($data['student_id']);
         $record = AttendanceRecord::updateOrCreate(
             [
                 'student_id' => $data['student_id'],
                 'date' => $data['date'],
-                'period_id' => $data['period_id'],
+                'period_id' => $data['period_id'] ?? null,
             ],
             array_merge($data, [
-                'school_id' => $request->user()->student->school_id ?? 1, // Fix: Teacher might not have school_id easy access if not in user table properly. Assuming user->school? User table doesn't have school_id. Teacher->classes->school_id. 
-                // Simplified: Fetch student's school
-                'class_id' => \App\Models\Student::find($data['student_id'])->class_id,
-                'school_id' => \App\Models\Student::find($data['student_id'])->school_id,
+                'class_id' => $student?->class_id,
+                'school_id' => $student?->school_id ?? 1,
                 'source_type' => 'manual',
             ])
         );
+
+        if ($record && in_array($record->status, ['leave', 'excused'], true)) {
+            $rollCallAttendanceSync->replaceAbsenceWithLeave($record);
+        }
 
         return response()->json($record);
     }
@@ -3352,7 +3355,7 @@ class AttendanceController extends Controller
                 );
                 
                 if ($record) {
-                    if (in_array($record->status, ['leave', 'excused'], true) && $record->leave_type_id) {
+                    if (in_array($record->status, ['leave', 'excused'], true)) {
                         $rollCallAttendanceSync->replaceAbsenceWithLeave($record);
                     }
                     $updatedCount++;
@@ -3380,7 +3383,7 @@ class AttendanceController extends Controller
                 );
                 
                 if ($record) {
-                    if (in_array($record->status, ['leave', 'excused'], true) && $record->leave_type_id) {
+                    if (in_array($record->status, ['leave', 'excused'], true)) {
                         $rollCallAttendanceSync->replaceAbsenceWithLeave($record);
                     }
                     $updatedCount++;
@@ -4312,7 +4315,7 @@ class AttendanceController extends Controller
         return response()->json($result);
     }
 
-    public function batchStore(Request $request)
+    public function batchStore(Request $request, RollCallAttendanceSyncService $rollCallAttendanceSync)
     {
         $user = $request->user();
         
@@ -4335,34 +4338,54 @@ class AttendanceController extends Controller
             'records.*.student_id' => 'required|exists:students,id',
             'records.*.date' => 'required|date',
             'records.*.status' => 'required|string',
+            'records.*.period_id' => 'nullable|integer',
+            'records.*.leave_type_id' => 'nullable|exists:leave_types,id',
             'class_id' => 'nullable|exists:classes,id'
         ]);
 
         $createdRecords = [];
         
         foreach ($validated['records'] as $recordData) {
+            $student = \App\Models\Student::find($recordData['student_id']);
             // Check if record already exists
-            $existing = AttendanceRecord::where('student_id', $recordData['student_id'])
-                ->where('date', $recordData['date'])
-                ->first();
+            $existingQuery = AttendanceRecord::where('student_id', $recordData['student_id'])
+                ->where('date', $recordData['date']);
+            if (array_key_exists('period_id', $recordData)) {
+                $recordData['period_id'] !== null
+                    ? $existingQuery->where('period_id', $recordData['period_id'])
+                    : $existingQuery->whereNull('period_id');
+            }
+            $existing = $existingQuery->first();
 
             if ($existing) {
                 // Update existing record
                 $existing->status = $recordData['status'];
+                if (array_key_exists('leave_type_id', $recordData)) {
+                    $existing->leave_type_id = $recordData['leave_type_id'];
+                }
                 $existing->marked_by = $user->id;
+                $existing->source_type = 'manual';
                 $existing->save();
-                $createdRecords[] = $existing;
+                $savedRecord = $existing;
             } else {
                 // Create new record
-                $record = AttendanceRecord::create([
+                $savedRecord = AttendanceRecord::create([
                     'student_id' => $recordData['student_id'],
+                    'class_id' => $student?->class_id ?? ($validated['class_id'] ?? null),
+                    'school_id' => $student?->school_id ?? 1,
                     'date' => $recordData['date'],
+                    'period_id' => $recordData['period_id'] ?? null,
                     'status' => $recordData['status'],
+                    'leave_type_id' => $recordData['leave_type_id'] ?? null,
                     'marked_by' => $user->id,
                     'source_type' => 'manual'
                 ]);
-                $createdRecords[] = $record;
             }
+
+            if ($savedRecord && in_array($savedRecord->status, ['leave', 'excused'], true)) {
+                $rollCallAttendanceSync->replaceAbsenceWithLeave($savedRecord);
+            }
+            $createdRecords[] = $savedRecord;
         }
 
         return response()->json([

@@ -631,6 +631,10 @@ class RollCallController extends Controller
                 ->get();
 
             $type = $rollCall->rollCallType;
+            // 解析点名缺勤落库状态与假类ID：单次课程点名若未显式关联请假类型，自动映射至本校旷课类型或对应状态，杜绝 status=leave + leave_type_id=NULL 幽灵记录
+            $absentMapping = $this->resolveAbsentAttendanceMapping($rollCall, $type);
+            $resolvedAbsentStatus = $absentMapping['status'];
+            $resolvedAbsentLeaveTypeId = $absentMapping['leave_type_id'];
             // 使用配置的节次ID数组，如果没有配置则不创建考勤记录
             $periodIds = $type->period_ids ?? [];
             
@@ -666,9 +670,10 @@ class RollCallController extends Controller
                                 // 待审批：附加 roll_call_pending 标记，供教师审批时参考
                                 $d['roll_call_pending'] = [
                                     'roll_call_type'      => $type->name,
-                                    'roll_call_time'      => $rollCall->roll_call_time->setTimezone('Asia/Shanghai')->format('H:i'),
+                                    'roll_call_time'      => $rollCall->roll_call_time->copy()->setTimezone('Asia/Shanghai')->format('H:i'),
                                     'roll_call_id'        => $rollCall->id,
-                                    'leave_type_id'       => $type->leave_type_id,
+                                    'leave_type_id'       => $resolvedAbsentLeaveTypeId,
+                                    'original_status'     => $resolvedAbsentStatus,
                                     'roll_call_record_id' => $record->id,
                                     'period_index'        => $index + 1,
                                     'total_periods'       => count($periodIds),
@@ -688,8 +693,8 @@ class RollCallController extends Controller
                             [
                                 'school_id' => $rollCall->school_id,
                                 'class_id' => $rollCall->class_id,
-                                'status' => 'leave',
-                                'leave_type_id' => $type->leave_type_id,
+                                'status' => $resolvedAbsentStatus,
+                                'leave_type_id' => $resolvedAbsentLeaveTypeId,
                                 'source_type' => 'roll_call',
                                 'source_id' => $rollCall->id,
                                 'is_self_applied' => false,
@@ -727,9 +732,10 @@ class RollCallController extends Controller
                             // 待审批：附加 roll_call_pending 标记
                             $d['roll_call_pending'] = [
                                 'roll_call_type'      => $type->name,
-                                'roll_call_time'      => $rollCall->roll_call_time->setTimezone('Asia/Shanghai')->format('H:i'),
+                                'roll_call_time'      => $rollCall->roll_call_time->copy()->setTimezone('Asia/Shanghai')->format('H:i'),
                                 'roll_call_id'        => $rollCall->id,
-                                'leave_type_id'       => $type->leave_type_id,
+                                'leave_type_id'       => $resolvedAbsentLeaveTypeId,
+                                'original_status'     => $resolvedAbsentStatus,
                                 'roll_call_record_id' => $record->id,
                             ];
                             $existingLeave->update(['details' => $d]);
@@ -747,8 +753,8 @@ class RollCallController extends Controller
                             [
                                 'school_id' => $rollCall->school_id,
                                 'class_id' => $rollCall->class_id,
-                                'status' => 'leave',
-                                'leave_type_id' => $type->leave_type_id,
+                                'status' => $resolvedAbsentStatus,
+                                'leave_type_id' => $resolvedAbsentLeaveTypeId,
                                 'is_self_applied' => false,
                                 'approval_status' => null,
                                 'details' => [
@@ -1051,6 +1057,9 @@ class RollCallController extends Controller
             } elseif ($targetStatus === 'absent') {
                 if ($rollCall->status === 'completed') {
                     $this->cleanupRollCallAttendanceRecords($rollCall, (int) $record->student_id, $rollCallDate, $periodIds, false);
+                    $absentMapping = $this->resolveAbsentAttendanceMapping($rollCall, $type);
+                    $resolvedAbsentStatus = $absentMapping['status'];
+                    $resolvedAbsentLeaveTypeId = $absentMapping['leave_type_id'];
 
                     // 如果配置了节次，为每个节次创建考勤记录
                     if (!empty($periodIds)) {
@@ -1081,7 +1090,8 @@ class RollCallController extends Controller
                                         'roll_call_type'      => $type?->name ?? '点名',
                                         'roll_call_time'      => $rollCallTimeLabel,
                                         'roll_call_id'        => $rollCall->id,
-                                        'leave_type_id'       => $type?->leave_type_id,
+                                        'leave_type_id'       => $resolvedAbsentLeaveTypeId,
+                                        'original_status'     => $resolvedAbsentStatus,
                                         'roll_call_record_id' => $record->id,
                                         'period_index'        => $index + 1,
                                         'total_periods'       => count($periodIds),
@@ -1100,8 +1110,8 @@ class RollCallController extends Controller
                                 [
                                     'school_id' => $rollCall->school_id,
                                     'class_id' => $rollCall->class_id,
-                                    'status' => 'leave',
-                                    'leave_type_id' => $type?->leave_type_id,
+                                    'status' => $resolvedAbsentStatus,
+                                    'leave_type_id' => $resolvedAbsentLeaveTypeId,
                                     'source_type' => 'roll_call',
                                     'source_id' => $rollCall->id,
                                     'is_self_applied' => false,
@@ -1142,7 +1152,8 @@ class RollCallController extends Controller
                                     'roll_call_type'      => $type?->name ?? '点名',
                                     'roll_call_time'      => $rollCallTimeLabel,
                                     'roll_call_id'        => $rollCall->id,
-                                    'leave_type_id'       => $type?->leave_type_id,
+                                    'leave_type_id'       => $resolvedAbsentLeaveTypeId,
+                                    'original_status'     => $resolvedAbsentStatus,
                                     'roll_call_record_id' => $record->id,
                                 ];
                                 $existingLeave->update(['details' => $d]);
@@ -1159,8 +1170,8 @@ class RollCallController extends Controller
                                 [
                                     'school_id' => $rollCall->school_id,
                                     'class_id' => $rollCall->class_id,
-                                    'status' => 'leave',
-                                    'leave_type_id' => $type?->leave_type_id,
+                                    'status' => $resolvedAbsentStatus,
+                                    'leave_type_id' => $resolvedAbsentLeaveTypeId,
                                     'is_self_applied' => false,
                                     'approval_status' => null,
                                     'scene' => 'regular',
@@ -1384,9 +1395,14 @@ class RollCallController extends Controller
                 return null;
             }
 
-            $restoredStatus = ($rollCallStatus === 'in_progress' && $record->marked_at === null)
-                ? 'pending'
-                : 'present';
+            if ($rollCallStatus === 'in_progress' && $record->marked_at === null) {
+                $restoredStatus = 'pending';
+            } elseif ($record->leave_status === 'pending_leave' && $record->marked_at === null) {
+                // 待审批补请假被驳回/撤回且学生从未打过到场卡时，已完成点名应兜底回退为缺勤而非已到
+                $restoredStatus = 'absent';
+            } else {
+                $restoredStatus = 'present';
+            }
 
             return [
                 'status' => $restoredStatus,
@@ -1905,6 +1921,38 @@ class RollCallController extends Controller
     }
 
     /**
+     * Resolve the attendance_records (status, leave_type_id) written when a roll-call student is absent.
+     * Prevents ghost records (status='leave', leave_type_id=NULL) on one-off course roll calls without an explicit leave_type_id.
+     */
+    private function resolveAbsentAttendanceMapping(RollCall $rollCall, ?RollCallType $type): array
+    {
+        $resolvedStatus = 'leave';
+        $resolvedLeaveTypeId = $type?->leave_type_id ? (int) $type->leave_type_id : null;
+
+        if (!$resolvedLeaveTypeId) {
+            $targetAbsent = $type?->absent_status ?: 'absent';
+            if ($targetAbsent === 'absent') {
+                $fallbackAbsentTypeId = LeaveType::where('school_id', $rollCall->school_id)
+                    ->where('slug', 'absent')
+                    ->value('id');
+                if ($fallbackAbsentTypeId) {
+                    $resolvedLeaveTypeId = (int) $fallbackAbsentTypeId;
+                    $resolvedStatus = 'leave';
+                } else {
+                    $resolvedStatus = 'absent';
+                }
+            } elseif (in_array($targetAbsent, ['late', 'early_leave'], true)) {
+                $resolvedStatus = $targetAbsent;
+            }
+        }
+
+        return [
+            'status' => $resolvedStatus,
+            'leave_type_id' => $resolvedLeaveTypeId,
+        ];
+    }
+
+    /**
      * Attach roll_call_pending metadata onto pending self-applied leave records covered by a completed roll call,
      * so teacher approval keeps on_leave and teacher rejection converts both attendance and roll_call record to absent.
      */
@@ -1916,6 +1964,7 @@ class RollCallController extends Controller
     ): void {
         $rollCallDate = $rollCall->roll_call_time->copy()->setTimezone('Asia/Shanghai')->toDateString();
         $rollCallTimeLabel = $rollCall->roll_call_time->copy()->setTimezone('Asia/Shanghai')->format('H:i');
+        $absentMapping = $this->resolveAbsentAttendanceMapping($rollCall, $type);
 
         if (!empty($periodIds)) {
             foreach ($periodIds as $index => $periodId) {
@@ -1940,7 +1989,8 @@ class RollCallController extends Controller
                         'roll_call_type'      => $type?->name ?? '点名',
                         'roll_call_time'      => $rollCallTimeLabel,
                         'roll_call_id'        => $rollCall->id,
-                        'leave_type_id'       => $type?->leave_type_id,
+                        'leave_type_id'       => $absentMapping['leave_type_id'],
+                        'original_status'     => $absentMapping['status'],
                         'roll_call_record_id' => $record->id,
                         'period_index'        => $index + 1,
                         'total_periods'       => count($periodIds),
@@ -1966,7 +2016,8 @@ class RollCallController extends Controller
                     'roll_call_type'      => $type?->name ?? '点名',
                     'roll_call_time'      => $rollCallTimeLabel,
                     'roll_call_id'        => $rollCall->id,
-                    'leave_type_id'       => $type?->leave_type_id,
+                    'leave_type_id'       => $absentMapping['leave_type_id'],
+                    'original_status'     => $absentMapping['status'],
                     'roll_call_record_id' => $record->id,
                 ];
                 $existingLeave->update(['details' => $d]);
@@ -1994,9 +2045,12 @@ class RollCallController extends Controller
             return $textLabel;
         }
         
-        // Priority 3: time_slot_name from details
-        if (!empty($details['time_slot_name'])) {
-            return $details['time_slot_name'];
+        // Priority 3: explicit period_names from details (preferred over stale time_slot_name)
+        if (!empty($details['period_names']) && is_array($details['period_names'])) {
+            $cleanNames = array_values(array_filter(array_map(fn ($v) => is_string($v) ? trim($v) : '', $details['period_names'])));
+            if (!empty($cleanNames)) {
+                return implode('、', $cleanNames);
+            }
         }
         
         // Priority 4: option_label from details
@@ -2004,7 +2058,12 @@ class RollCallController extends Controller
             return $details['option_label'];
         }
         
-        // Priority 5: Look up option in input_config
+        // Priority 5: time_slot_name from details
+        if (!empty($details['time_slot_name'])) {
+            return $details['time_slot_name'];
+        }
+        
+        // Priority 6: Look up option in input_config
         $optionKey = $details['option'] ?? null;
         if ($optionKey && is_string($optionKey)) {
             $options = $inputConfig['options'] ?? [];
@@ -2014,11 +2073,6 @@ class RollCallController extends Controller
                 }
             }
             return $optionKey;
-        }
-        
-        // Priority 6: period_names from details
-        if (!empty($details['period_names']) && is_array($details['period_names'])) {
-            return implode('、', $details['period_names']);
         }
         
         // Priority 7: Look up period names from period IDs using SystemSetting
