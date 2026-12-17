@@ -42,8 +42,13 @@ class RollCallController extends Controller
                 ->pluck('id');
             $query->whereIn('class_id', $classId ? [$classId] : $classIds);
         } elseif ($user->role === 'student' && $user->student) {
-            // Roll call admin only sees their own created
-            $query->where('created_by', $user->id);
+            if ((bool) $user->student->is_class_admin && $user->student->class_id) {
+                // 班级学生管理员可查看本班全部点名（含班主任与点名员发起的点名），以便修改缺勤状态
+                $query->where('class_id', $user->student->class_id);
+            } else {
+                // 普通点名员仅查看自己发起的点名
+                $query->where('created_by', $user->id);
+            }
         } elseif (in_array($user->role, ['admin', 'system_admin', 'school_admin'])) {
             // Admin can see all, filter by class_id if provided
             if ($classId) {
@@ -95,7 +100,11 @@ class RollCallController extends Controller
             $classIds = $user->teacherClasses->pluck('id');
             $query->whereIn('class_id', $classIds);
         } elseif ($user->role === 'student') {
-            $query->where('created_by', $user->id);
+            if ($user->student && (bool) $user->student->is_class_admin && $user->student->class_id) {
+                $query->where('class_id', $user->student->class_id);
+            } else {
+                $query->where('created_by', $user->id);
+            }
         }
 
         return response()->json($query->orderBy('created_at', 'desc')->get());
@@ -221,6 +230,76 @@ class RollCallController extends Controller
         }
         $resolvedType = $type ?? ($rollCall->relationLoaded('rollCallType') ? $rollCall->rollCallType : $rollCall->rollCallType()->first());
         return $resolvedType !== null && !$resolvedType->is_active;
+    }
+
+    /**
+     * 判断学生是否有权查看某场点名详情：
+     * 1) 本班班级学生管理员（is_class_admin）可查看本班全部点名；
+     * 2) 其他学生仅可查看自己发起的点名。
+     */
+    public static function canStudentAccessRollCall($user, RollCall $rollCall): bool
+    {
+        if (!$user || $user->role !== 'student') {
+            return false;
+        }
+        if ((int) $rollCall->created_by === (int) $user->id) {
+            return true;
+        }
+        return $user->student
+            && (bool) $user->student->is_class_admin
+            && (int) ($user->student->class_id ?? 0) === (int) $rollCall->class_id;
+    }
+
+    /**
+     * 判断学生是否有权修改某场点名的学生状态：
+     * 1) 本班班级学生管理员（is_class_admin）可修改本班任意点名的非请假/迟到早退记录；
+     * 2) 自己发起的单次课程点名（班级考勤员）可修改；
+     * 3) 普通点名员对自己发起的授权点名（激活点名员且类型在白名单内，或已授予 can_modify_records）可修改。
+     */
+    public static function canStudentModifyRollCallRecords($user, RollCall $rollCall, ?RollCallAdmin $admin, ?RollCallType $type = null): bool
+    {
+        if (!$user || $user->role !== 'student' || !$user->student) {
+            return false;
+        }
+        if ((int) ($user->student->class_id ?? 0) !== (int) $rollCall->class_id) {
+            return false;
+        }
+        if ((bool) $user->student->is_class_admin) {
+            return true;
+        }
+        if (self::canStudentManageOwnCourseRollCall($user, $rollCall, $type)) {
+            return true;
+        }
+        if ($admin && (bool) $admin->is_active) {
+            $typeIds = array_map('intval', $admin->roll_call_type_ids ?? []);
+            $authorizedForType = in_array((int) $rollCall->roll_call_type_id, $typeIds, true);
+            $isOwnRollCall = (int) $rollCall->created_by === (int) $user->id;
+            if ($isOwnRollCall && $authorizedForType) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 判断点名记录是否对学生角色锁定不可修改：
+     * 正式请假 / 待审批请假锁定防误改；迟到 / 早退记录允许班主任、班级管理员及发起点名员再次调整。
+     */
+    public static function isRollCallRecordLockedForStudent(RollCallRecord $record): bool
+    {
+        if ($record->status !== 'on_leave') {
+            return false;
+        }
+        if (in_array($record->leave_status, ['late', 'early_leave'], true)) {
+            return false;
+        }
+        $leaveTypeSlug = $record->relationLoaded('leaveType')
+            ? $record->leaveType?->slug
+            : $record->leaveType()->value('slug');
+        if (in_array($leaveTypeSlug, ['late', 'early_leave'], true)) {
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -397,7 +476,7 @@ class RollCallController extends Controller
                 return response()->json(['error' => 'Unauthorized'], 403);
             }
         } elseif ($user->role === 'student') {
-            if ((int) $rollCall->created_by !== (int) $user->id) {
+            if (!self::canStudentAccessRollCall($user, $rollCall)) {
                 return response()->json(['error' => 'Unauthorized'], 403);
             }
         }
@@ -462,20 +541,11 @@ class RollCallController extends Controller
         } elseif (in_array($user->role, ['admin', 'system_admin'])) {
             $canModifyRecords = true;
         } elseif ($user->role === 'student' && $user->student) {
-            if (self::canStudentManageOwnCourseRollCall($user, $rollCall, $rollCall->rollCallType)) {
-                $canModifyRecords = true;
-            } else {
-                $admin = RollCallAdmin::where('student_id', $user->student->id)
-                    ->where('class_id', $rollCall->class_id)
-                    ->where('is_active', true)
-                    ->first();
-                
-                if ($admin && $admin->can_modify_records) {
-                    if (in_array((int) $rollCall->roll_call_type_id, array_map('intval', $admin->roll_call_type_ids ?? []), true)) {
-                        $canModifyRecords = true;
-                    }
-                }
-            }
+            $admin = RollCallAdmin::where('student_id', $user->student->id)
+                ->where('class_id', $rollCall->class_id)
+                ->where('is_active', true)
+                ->first();
+            $canModifyRecords = self::canStudentModifyRollCallRecords($user, $rollCall, $admin, $rollCall->rollCallType);
         }
 
         $response = $rollCall->toArray();
@@ -502,7 +572,7 @@ class RollCallController extends Controller
                 return response()->json(['error' => 'Unauthorized'], 403);
             }
         } elseif ($user->role === 'student') {
-            if ((int) $rollCall->created_by !== (int) $user->id) {
+            if (!self::canStudentAccessRollCall($user, $rollCall)) {
                 return response()->json(['error' => 'Unauthorized'], 403);
             }
         }
@@ -554,7 +624,7 @@ class RollCallController extends Controller
                 return response()->json(['error' => 'Unauthorized'], 403);
             }
         } elseif ($user->role === 'student') {
-            if ((int) $rollCall->created_by !== (int) $user->id) {
+            if (!self::canStudentAccessRollCall($user, $rollCall)) {
                 return response()->json(['error' => 'Unauthorized'], 403);
             }
         }
@@ -953,29 +1023,17 @@ class RollCallController extends Controller
         } elseif (in_array($user->role, ['admin', 'system_admin'])) {
             $canModify = true;
         } elseif ($user->role === 'student' && $user->student) {
-            if (self::canStudentManageOwnCourseRollCall($user, $rollCall)) {
-                $canModify = true;
-                $debugInfo['class_admin_course_owner'] = true;
-            } else {
-                // Check if student is a roll call admin with modify permission
-                $admin = RollCallAdmin::where('student_id', $user->student->id)
-                    ->where('class_id', $rollCall->class_id)
-                    ->where('is_active', true)
-                    ->first();
-                
-                $debugInfo['admin_found'] = $admin ? true : false;
-                $debugInfo['admin_can_modify'] = $admin?->can_modify_records;
-                $debugInfo['admin_type_ids'] = $admin?->roll_call_type_ids;
-                
-                if ($admin && $admin->can_modify_records) {
-                    // Also check if admin is authorized for this roll call type
-                    $typeIds = array_map('intval', $admin->roll_call_type_ids ?? []);
-                    $debugInfo['type_check'] = in_array((int) $rollCall->roll_call_type_id, $typeIds, true);
-                    if (in_array((int) $rollCall->roll_call_type_id, $typeIds, true)) {
-                        $canModify = true;
-                    }
-                }
-            }
+            $admin = RollCallAdmin::where('student_id', $user->student->id)
+                ->where('class_id', $rollCall->class_id)
+                ->where('is_active', true)
+                ->first();
+
+            $debugInfo['is_class_admin'] = (bool) $user->student->is_class_admin;
+            $debugInfo['admin_found'] = $admin ? true : false;
+            $debugInfo['admin_can_modify'] = $admin?->can_modify_records;
+            $debugInfo['admin_type_ids'] = $admin?->roll_call_type_ids;
+
+            $canModify = self::canStudentModifyRollCallRecords($user, $rollCall, $admin);
         }
 
         \Log::info('updateRecord permission check', $debugInfo + ['canModify' => $canModify]);
@@ -988,13 +1046,13 @@ class RollCallController extends Controller
             return response()->json(['error' => '点名记录不属于当前点名'], 404);
         }
 
-        // 学生点名员/学生管理员严禁修改已有请假或教师考勤标记的学生状态
-        if ($user->role === 'student' && $record->status === 'on_leave') {
-            return response()->json(['error' => '该学生已有请假或考勤标记，点名员不可修改'], 403);
+        // 学生点名员/班级学生管理员严禁覆盖已有正式或待审批请假，但允许调整迟到/早退记录
+        if ($user->role === 'student' && self::isRollCallRecordLockedForStudent($record)) {
+            return response()->json(['error' => '该学生已有请假记录，点名员与学生管理员不可修改'], 403);
         }
 
         $validated = $request->validate([
-            'status' => 'required|in:present,absent,on_leave',
+            'status' => 'required|in:present,absent,on_leave,late,early_leave',
             'leave_type_id' => 'nullable|integer|exists:leave_types,id',
         ]);
 
@@ -1012,7 +1070,20 @@ class RollCallController extends Controller
         $rollCallTimeLabel = $rollCallTimeLocal->format('H:i');
 
         $resolvedLeaveType = null;
-        if ($targetStatus === 'on_leave') {
+        if (in_array($targetStatus, ['late', 'early_leave'], true)) {
+            if ($requestedLeaveTypeId !== null) {
+                $resolvedLeaveType = LeaveType::where('id', $requestedLeaveTypeId)
+                    ->where('school_id', $rollCall->school_id)
+                    ->first();
+                if (!$resolvedLeaveType) {
+                    return response()->json(['error' => '所选考勤类型无效或不属于当前学校'], 422);
+                }
+            } else {
+                $resolvedLeaveType = LeaveType::where('school_id', $rollCall->school_id)
+                    ->where('slug', $targetStatus)
+                    ->first();
+            }
+        } elseif ($targetStatus === 'on_leave') {
             if ($requestedLeaveTypeId !== null) {
                 $resolvedLeaveType = LeaveType::where('id', $requestedLeaveTypeId)
                     ->where('school_id', $rollCall->school_id)
@@ -1197,22 +1268,28 @@ class RollCallController extends Controller
                     'marked_by' => $user->id,
                 ]);
             } else {
-                // targetStatus === 'on_leave'
+                // targetStatus === 'on_leave' | 'late' | 'early_leave'
+                $isExplicitLateOrEarly = in_array($targetStatus, ['late', 'early_leave'], true);
                 $periodNameMap = $this->resolveRollCallPeriodNameMap($periodIds, $type);
                 $periodNames = array_values($periodNameMap);
                 $periodLabel = !empty($periodNames)
                     ? implode('、', $periodNames)
                     : (trim(str_replace('点名', '', $type?->name ?? '')) ?: ($type?->name ?? '点名'));
-                $leaveTypeName = $resolvedLeaveType?->name ?? '请假';
+                $fallbackStatusName = match ($targetStatus) {
+                    'late' => '迟到',
+                    'early_leave' => '早退',
+                    default => '请假',
+                };
+                $leaveTypeName = $resolvedLeaveType?->name ?? $fallbackStatusName;
                 $leaveDetail = $leaveTypeName . '(' . $periodLabel . ')';
-                $leaveStatusValue = 'manual_on_leave';
+                $leaveStatusValue = $isExplicitLateOrEarly ? $targetStatus : 'manual_on_leave';
                 $finalLeaveTypeId = $resolvedLeaveType?->id;
 
                 if ($rollCall->status === 'completed') {
                     $this->cleanupRollCallAttendanceRecords($rollCall, (int) $record->student_id, $rollCallDate, $periodIds, false);
 
                     $student = Student::find($record->student_id);
-                    $existingLeaveInfo = ($requestedLeaveTypeId === null && $student)
+                    $existingLeaveInfo = (!$isExplicitLateOrEarly && $requestedLeaveTypeId === null && $student)
                         ? $this->getStudentLeaveInfo($student, $rollCall->roll_call_time, $type, $rollCall->id)
                         : null;
 
@@ -1221,9 +1298,11 @@ class RollCallController extends Controller
                         $leaveDetail = $existingLeaveInfo['detail'] ?? $leaveDetail;
                         $leaveStatusValue = $existingLeaveInfo['status'] ?? 'leave';
                     } else {
-                        $attendanceStatus = ($resolvedLeaveType && in_array($resolvedLeaveType->slug, ['absent', 'late', 'early_leave'], true))
-                            ? $resolvedLeaveType->slug
-                            : 'leave';
+                        $attendanceStatus = $isExplicitLateOrEarly
+                            ? $targetStatus
+                            : (($resolvedLeaveType && in_array($resolvedLeaveType->slug, ['absent', 'late', 'early_leave'], true))
+                                ? $resolvedLeaveType->slug
+                                : 'leave');
 
                         if (!empty($periodIds)) {
                             foreach ($periodIds as $periodId) {

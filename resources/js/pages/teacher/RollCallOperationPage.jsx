@@ -3,7 +3,7 @@ import Layout from '../../components/Layout';
 import axios from 'axios';
 import { format, parseISO } from 'date-fns';
 import { useParams, useNavigate } from 'react-router-dom';
-import { CheckIcon, XMarkIcon, ArrowLeftIcon, CheckCircleIcon, PencilIcon, MinusIcon, PlusIcon, LockClosedIcon } from '@heroicons/react/24/outline';
+import { CheckIcon, XMarkIcon, ArrowLeftIcon, CheckCircleIcon, PencilIcon, MinusIcon, PlusIcon, LockClosedIcon, ClockIcon } from '@heroicons/react/24/outline';
 import useAuthStore from '../../store/authStore';
 
 export default function RollCallOperationPage() {
@@ -18,10 +18,25 @@ export default function RollCallOperationPage() {
     const [editingRecord, setEditingRecord] = useState(null);
     const [inspectingLeaveRecord, setInspectingLeaveRecord] = useState(null);
     const [canModifyRecords, setCanModifyRecords] = useState(false);
+    const [leaveTypes, setLeaveTypes] = useState([]);
     const isTeacherOrAdmin = ['teacher', 'admin', 'system_admin', 'school_admin', 'department_manager'].includes(user?.role);
 
+    const isLateOrEarlyLeave = (rec) =>
+        rec?.status === 'on_leave' && (
+            rec?.leave_status === 'late' ||
+            rec?.leave_status === 'early_leave' ||
+            rec?.leave_type?.slug === 'late' ||
+            rec?.leave_type?.slug === 'early_leave'
+        );
+
     const isPendingApprovalLeave = (rec) =>
-        rec?.leave_status === 'pending_leave' || (rec?.leave_detail || '').includes('待审批');
+        !isLateOrEarlyLeave(rec) && (rec?.leave_status === 'pending_leave' || (rec?.leave_detail || '').includes('待审批'));
+
+    const lateLeaveType = leaveTypes.find(t => t.is_active && t.slug === 'late');
+    const earlyLeaveType = leaveTypes.find(t => t.is_active && t.slug === 'early_leave');
+    const selectableLeaveTypes = leaveTypes.filter(
+        t => t.is_active && !['absent', 'late', 'early_leave'].includes(t.slug)
+    );
 
     // 列数配置，从 localStorage 读取，默认1列
     const [columnCount, setColumnCount] = useState(() => {
@@ -43,9 +58,13 @@ export default function RollCallOperationPage() {
     const fetchRollCall = async () => {
         setLoading(true);
         try {
-            const res = await axios.get(`/roll-calls/${id}`);
+            const [res, typesRes] = await Promise.all([
+                axios.get(`/roll-calls/${id}`),
+                axios.get('/leave-types').catch(() => ({ data: [] })),
+            ]);
             setRollCall(res.data);
             setRecords(res.data.records || []);
+            setLeaveTypes(Array.isArray(typesRes.data) ? typesRes.data : []);
             // Get canModifyRecords directly from API response
             setCanModifyRecords(res.data.can_modify_records || false);
         } catch (err) {
@@ -155,7 +174,8 @@ export default function RollCallOperationPage() {
 
     // Stats
     const presentCount = records.filter(r => r.status === 'present').length;
-    const onLeaveCount = records.filter(r => r.status === 'on_leave').length;
+    const lateEarlyCount = records.filter(r => isLateOrEarlyLeave(r)).length;
+    const onLeaveCount = records.filter(r => r.status === 'on_leave' && !isLateOrEarlyLeave(r)).length;
     const absentCount = records.filter(r => r.status === 'absent').length;
     const pendingCount = records.filter(r => r.status === 'pending').length;
     // 使用 rollCall.total_students 以保持与历史列表一致，如果没有则使用 records.length
@@ -210,7 +230,7 @@ export default function RollCallOperationPage() {
 
                 {/* Stats Bar */}
                 <div className="bg-white rounded-lg shadow p-4">
-                    <div className={`grid gap-4 text-center ${isCompleted ? 'grid-cols-5' : 'grid-cols-4'}`}>
+                    <div className={`grid gap-4 text-center ${isCompleted ? (lateEarlyCount > 0 ? 'grid-cols-6' : 'grid-cols-5') : (lateEarlyCount > 0 ? 'grid-cols-5' : 'grid-cols-4')}`}>
                         <div>
                             <div className="text-2xl font-bold text-gray-900">{totalCount}</div>
                             <div className="text-sm text-gray-500">应到</div>
@@ -223,6 +243,12 @@ export default function RollCallOperationPage() {
                             <div className="text-2xl font-bold text-blue-600">{onLeaveCount}</div>
                             <div className="text-sm text-gray-500">请假</div>
                         </div>
+                        {lateEarlyCount > 0 && (
+                            <div>
+                                <div className="text-2xl font-bold text-amber-600">{lateEarlyCount}</div>
+                                <div className="text-sm text-gray-500">迟到/早退</div>
+                            </div>
+                        )}
                         {isCompleted && (
                             <div>
                                 <div className="text-2xl font-bold text-red-600">{absentCount}</div>
@@ -297,21 +323,25 @@ export default function RollCallOperationPage() {
 
                             const isPresent = record.status === 'present';
                             const isOnLeave = record.status === 'on_leave';
+                            const isLateEarly = isLateOrEarlyLeave(record);
                             const isPendingLeave = isOnLeave && isPendingApprovalLeave(record);
                             const isAbsent = record.status === 'absent';
                             const isPending = record.status === 'pending';
-                            const leaveDetailText = record.leave_detail || record.leave_type?.name || '请假';
+                            const leaveDetailText = record.leave_detail || record.leave_type?.name || (record.leave_status === 'late' ? '迟到' : (record.leave_status === 'early_leave' ? '早退' : '请假'));
 
                             // Determine if row is clickable
-                            // 请假学生始终可点击弹出只读「请假与去向详情」，绝不可由点名员修改状态
-                            const isNonLeaveEditable = !isOnLeave && !saving && (
-                                rollCall?.status === 'in_progress' ||
+                            // 正式请假学生始终可点击弹出只读「请假与去向详情」；迟到/早退及非请假学生在已完成且有修改权限时弹出状态修改窗
+                            const isNonLeaveEditable = (!isOnLeave || isLateEarly) && !saving && (
+                                (!isOnLeave && rollCall?.status === 'in_progress') ||
                                 ((isCompleted || isCancelled) && canModifyRecords)
                             );
                             const isRowClickable = isOnLeave || isNonLeaveEditable;
 
-                            // Handle row click - inspect leave detail for on_leave; toggle present for others
                             const handleRowClick = () => {
+                                if (isLateEarly && (isCompleted || isCancelled) && canModifyRecords) {
+                                    setEditingRecord(record);
+                                    return;
+                                }
                                 if (isOnLeave) {
                                     setInspectingLeaveRecord(record);
                                     return;
@@ -319,12 +349,9 @@ export default function RollCallOperationPage() {
                                 if (!isNonLeaveEditable) return;
 
                                 if (rollCall?.status === 'in_progress') {
-                                    // For in-progress: toggle between present and pending
                                     toggleStudent(record.student_id, !isPresent);
                                 } else if ((isCompleted || isCancelled) && canModifyRecords) {
-                                    // For completed: toggle between present and absent
-                                    const newStatus = isPresent ? 'absent' : 'present';
-                                    updateRecordStatus(record.id, newStatus);
+                                    setEditingRecord(record);
                                 }
                             };
 
@@ -332,14 +359,14 @@ export default function RollCallOperationPage() {
                                 <div
                                     key={record.id}
                                     onClick={handleRowClick}
-                                    title={isOnLeave ? `${leaveDetailText}（点击查看完整请假与去向详情，不可修改）` : undefined}
-                                    className={`p-3 flex items-center justify-between gap-2 transition-all duration-150 ${isOnLeave ? (isPendingLeave ? 'bg-amber-50' : 'bg-blue-50') :
+                                    title={isOnLeave ? (isLateEarly ? `${leaveDetailText}（点击修改状态）` : `${leaveDetailText}（点击查看完整请假与去向详情）`) : undefined}
+                                    className={`p-3 flex items-center justify-between gap-2 transition-all duration-150 ${isOnLeave ? ((isLateEarly || isPendingLeave) ? 'bg-amber-50' : 'bg-blue-50') :
                                         isPresent ? 'bg-green-50' :
                                             isAbsent ? 'bg-red-50' : 'bg-white'
                                         } ${isRowClickable ? 'cursor-pointer hover:bg-opacity-80 active:scale-[0.99]' : ''}`}
                                 >
                                     <div className="flex items-center gap-3 min-w-0 flex-1">
-                                        <div className={`w-10 h-10 rounded-full flex items-center justify-center text-white font-bold text-sm flex-shrink-0 ${isOnLeave ? (isPendingLeave ? 'bg-amber-500' : 'bg-blue-500') :
+                                        <div className={`w-10 h-10 rounded-full flex items-center justify-center text-white font-bold text-sm flex-shrink-0 ${isOnLeave ? ((isLateEarly || isPendingLeave) ? 'bg-amber-500' : 'bg-blue-500') :
                                             isPresent ? 'bg-green-500' :
                                                 isAbsent ? 'bg-red-500' : 'bg-gray-300'
                                             }`}>
@@ -349,7 +376,11 @@ export default function RollCallOperationPage() {
                                             <div className="flex items-center gap-1.5 min-w-0">
                                                 <span className="font-medium text-gray-900 truncate">{displayName}</span>
                                                 {isOnLeave && (
-                                                    <LockClosedIcon className={`h-3.5 w-3.5 flex-shrink-0 ${isPendingLeave ? 'text-amber-600' : 'text-blue-600'}`} title="已锁定，不可修改" />
+                                                    isLateEarly ? (
+                                                        <ClockIcon className="h-3.5 w-3.5 flex-shrink-0 text-amber-600" title="迟到/早退，点击可调整" />
+                                                    ) : (
+                                                        <LockClosedIcon className={`h-3.5 w-3.5 flex-shrink-0 ${isPendingLeave ? 'text-amber-600' : 'text-blue-600'}`} title="已锁定，不可修改" />
+                                                    )
                                                 )}
                                                 {isPendingLeave && (
                                                     <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-100 text-amber-800 flex-shrink-0">
@@ -363,9 +394,9 @@ export default function RollCallOperationPage() {
                                                     签到于 {record.marked_at_local}
                                                 </div>
                                             )}
-                                            {/* 请假信息 - 2列及以上时显示在名字下方（完整事由/去向，点击可看全文） */}
+                                            {/* 请假/迟到早退信息 - 2列及以上时显示在名字下方 */}
                                             {isOnLeave && columnCount >= 2 && (
-                                                <div className={`text-xs mt-0.5 break-words line-clamp-2 ${isPendingLeave ? 'text-amber-700' : 'text-blue-700'}`}>
+                                                <div className={`text-xs mt-0.5 break-words line-clamp-2 ${(isLateEarly || isPendingLeave) ? 'text-amber-700' : 'text-blue-700'}`}>
                                                     {leaveDetailText}
                                                 </div>
                                             )}
@@ -376,7 +407,7 @@ export default function RollCallOperationPage() {
                                     {columnCount === 1 && (
                                         <div className="flex items-center gap-2 flex-shrink-0 max-w-[60%]">
                                             {isOnLeave ? (
-                                                <span className={`px-3 py-1 rounded-lg text-xs sm:text-sm whitespace-normal break-words text-left leading-snug ${isPendingLeave ? 'bg-amber-100 text-amber-900' : 'bg-blue-100 text-blue-800'}`}>
+                                                <span className={`px-3 py-1 rounded-lg text-xs sm:text-sm whitespace-normal break-words text-left leading-snug ${(isLateEarly || isPendingLeave) ? 'bg-amber-100 text-amber-900' : 'bg-blue-100 text-blue-800'}`}>
                                                     {leaveDetailText}
                                                 </span>
                                             ) : isCompleted || isCancelled ? (
@@ -428,13 +459,13 @@ export default function RollCallOperationPage() {
                         <button
                             onClick={completeRollCall}
                             disabled={saving}
-                            className={`flex-1 max-w-xs px-6 py-3 rounded-lg text-white font-medium transition-all flex items-center justify-center gap-2 ${presentCount === totalCount - onLeaveCount
+                            className={`flex-1 max-w-xs px-6 py-3 rounded-lg text-white font-medium transition-all flex items-center justify-center gap-2 ${presentCount === totalCount - onLeaveCount - lateEarlyCount
                                 ? 'bg-green-500 hover:bg-green-600 shadow-lg'
                                 : 'bg-indigo-600 hover:bg-indigo-700'
                                 }`}
                         >
                             <CheckCircleIcon className="h-5 w-5" />
-                            完成点名 ({presentCount}/{totalCount - onLeaveCount})
+                            完成点名 ({presentCount}/{totalCount - onLeaveCount - lateEarlyCount})
                         </button>
                     </div>
                 </div>
@@ -511,6 +542,30 @@ export default function RollCallOperationPage() {
                                         onClick={() => {
                                             const recId = inspectingLeaveRecord.id;
                                             setInspectingLeaveRecord(null);
+                                            updateRecordStatus(recId, 'late', lateLeaveType?.id);
+                                        }}
+                                        className="px-3 py-1.5 text-xs font-medium rounded-lg border border-amber-300 text-amber-700 hover:bg-amber-50"
+                                    >
+                                        改为迟到
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={saving}
+                                        onClick={() => {
+                                            const recId = inspectingLeaveRecord.id;
+                                            setInspectingLeaveRecord(null);
+                                            updateRecordStatus(recId, 'early_leave', earlyLeaveType?.id);
+                                        }}
+                                        className="px-3 py-1.5 text-xs font-medium rounded-lg border border-orange-300 text-orange-700 hover:bg-orange-50"
+                                    >
+                                        改为早退
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={saving}
+                                        onClick={() => {
+                                            const recId = inspectingLeaveRecord.id;
+                                            setInspectingLeaveRecord(null);
                                             updateRecordStatus(recId, 'absent');
                                         }}
                                         className="px-3 py-1.5 text-xs font-medium rounded-lg border border-red-300 text-red-700 hover:bg-red-50"
@@ -525,6 +580,86 @@ export default function RollCallOperationPage() {
                                 className="px-4 py-1.5 text-sm font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
                             >
                                 知道了
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* Completed Roll Call Record Status Edit Modal (班主任 / 班级学生管理员 / 发起点名员) */}
+            {editingRecord && (
+                <div
+                    className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50 p-4"
+                    onClick={() => setEditingRecord(null)}
+                >
+                    <div
+                        className="bg-white rounded-xl shadow-xl max-w-sm w-full overflow-hidden"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <div className="px-5 py-4 border-b flex items-center justify-between">
+                            <h3 className="text-base font-semibold text-gray-900">
+                                修改 {editingRecord.student?.user?.name || editingRecord.student?.name || ''} 的点名状态
+                            </h3>
+                            <button
+                                type="button"
+                                onClick={() => setEditingRecord(null)}
+                                className="text-gray-400 hover:text-gray-600"
+                            >
+                                <XMarkIcon className="h-5 w-5" />
+                            </button>
+                        </div>
+                        <div className="p-4 space-y-2">
+                            <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => updateRecordStatus(editingRecord.id, 'present')}
+                                className="w-full py-2.5 px-4 rounded-lg border border-green-300 text-green-700 hover:bg-green-50 font-medium text-sm"
+                            >
+                                标记为已到
+                            </button>
+                            <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => updateRecordStatus(editingRecord.id, 'late', lateLeaveType?.id)}
+                                className="w-full py-2.5 px-4 rounded-lg border border-amber-300 text-amber-700 hover:bg-amber-50 font-medium text-sm"
+                            >
+                                标记为迟到
+                            </button>
+                            <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => updateRecordStatus(editingRecord.id, 'early_leave', earlyLeaveType?.id)}
+                                className="w-full py-2.5 px-4 rounded-lg border border-orange-300 text-orange-700 hover:bg-orange-50 font-medium text-sm"
+                            >
+                                标记为早退
+                            </button>
+                            <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => updateRecordStatus(editingRecord.id, 'absent')}
+                                className="w-full py-2.5 px-4 rounded-lg border border-red-300 text-red-700 hover:bg-red-50 font-medium text-sm"
+                            >
+                                标记为缺勤
+                            </button>
+                            {selectableLeaveTypes.map((lt) => (
+                                <button
+                                    key={lt.id}
+                                    type="button"
+                                    disabled={saving}
+                                    onClick={() => updateRecordStatus(editingRecord.id, 'on_leave', lt.id)}
+                                    className="w-full py-2.5 px-4 rounded-lg border border-blue-200 text-blue-700 hover:bg-blue-50 font-medium text-sm"
+                                >
+                                    标记为请假 · {lt.name}
+                                </button>
+                            ))}
+                        </div>
+                        <div className="px-4 py-3 bg-gray-50 border-t flex justify-end">
+                            <button
+                                type="button"
+                                onClick={() => setEditingRecord(null)}
+                                className="px-4 py-1.5 text-sm text-gray-600 hover:text-gray-800"
+                            >
+                                取消
                             </button>
                         </div>
                     </div>

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.ManageAccounts
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -575,6 +576,12 @@ fun RollCallOperationScreen(rollCallId: Int, onBack: () -> Unit) {
     val selectableLeaveTypes = remember(leaveTypes) {
         leaveTypes.filter { it.isActive && it.mappedAttendanceStatus == "leave" }
     }
+    val lateLeaveType = remember(leaveTypes) {
+        leaveTypes.firstOrNull { it.isActive && it.mappedAttendanceStatus == "late" }
+    }
+    val earlyLeaveType = remember(leaveTypes) {
+        leaveTypes.firstOrNull { it.isActive && it.mappedAttendanceStatus == "early_leave" }
+    }
 
     fun load() {
         scope.launch {
@@ -613,14 +620,22 @@ fun RollCallOperationScreen(rollCallId: Int, onBack: () -> Unit) {
     LaunchedEffect(rollCallId) { load() }
 
     val presentCount = records.count { it.status == "present" }
-    val onLeaveCount = records.count { it.status == "on_leave" }
+    val lateEarlyCount = records.count { it.isLateOrEarlyLeave }
+    val onLeaveCount = records.count { it.status == "on_leave" && !it.isLateOrEarlyLeave }
     val pendingCount = records.count { it.status == "pending" }
     val absentCount = records.count { it.status == "absent" }
 
     val filtered = remember(records, searchText, statusFilter) {
         val q = searchText.trim().lowercase()
         records.filter { rec ->
-            if (statusFilter != null && rec.status != statusFilter) return@filter false
+            if (statusFilter != null) {
+                val matched = when (statusFilter) {
+                    "on_leave" -> rec.status == "on_leave" && !rec.isLateOrEarlyLeave
+                    "late_early" -> rec.isLateOrEarlyLeave
+                    else -> rec.status == statusFilter
+                }
+                if (!matched) return@filter false
+            }
             if (q.isEmpty()) true
             else rec.studentName.lowercase().contains(q) || (rec.studentNo ?: "").lowercase().contains(q)
         }
@@ -633,6 +648,7 @@ fun RollCallOperationScreen(rollCallId: Int, onBack: () -> Unit) {
     val activeFilterLabel = when (statusFilter) {
         "present" -> "已到"
         "on_leave" -> "请假"
+        "late_early" -> "迟到/早退"
         "pending" -> "未点"
         "absent" -> "缺勤"
         else -> null
@@ -724,6 +740,17 @@ fun RollCallOperationScreen(rollCallId: Int, onBack: () -> Unit) {
                             onClick = { toggleStatusFilter("on_leave") },
                             modifier = Modifier.weight(1f)
                         )
+                        if (lateEarlyCount > 0) {
+                            RollCallMetricPill(
+                                title = "迟到/早退",
+                                value = lateEarlyCount,
+                                color = Color(0xFFD97706),
+                                highlightColor = Color(0xFFD97706),
+                                selected = statusFilter == "late_early",
+                                onClick = { toggleStatusFilter("late_early") },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                         if (isInProgress) {
                             RollCallMetricPill(
                                 title = "未点",
@@ -831,10 +858,15 @@ fun RollCallOperationScreen(rollCallId: Int, onBack: () -> Unit) {
                         val compact = columnCount >= 3
                         val isPresent = rec.status == "present"
                         val isOnLeave = rec.status == "on_leave"
+                        val isLateOrEarly = rec.isLateOrEarlyLeave
                         val isPendingLeave = isOnLeave && rec.isPendingApprovalLeave
                         val tileColor = when (rec.status) {
                             "present" -> Color(0xFF16A34A)
-                            "on_leave" -> if (isPendingLeave) Color(0xFFEA580C) else Color(0xFF2563EB)
+                            "on_leave" -> when {
+                                isLateOrEarly -> Color(0xFFD97706)
+                                isPendingLeave -> Color(0xFFEA580C)
+                                else -> Color(0xFF2563EB)
+                            }
                             "absent" -> Color(0xFFDC2626)
                             else -> Color(0xFF64748B)
                         }
@@ -847,7 +879,12 @@ fun RollCallOperationScreen(rollCallId: Int, onBack: () -> Unit) {
                             },
                             border = BorderStroke(1.2.dp, tileColor.copy(alpha = if (rec.status == "pending") 0.25f else 0.6f)),
                             modifier = Modifier.fillMaxWidth().clickable {
-                                // 请假/考勤标记学生：点名员严格只读不可修改，点击统一弹出「请假与去向详情」查看完整事由/备注
+                                // 迟到/早退记录在已完成且有修改权限时，点击直接弹出状态修改框（班主任/班级管理员/发起点名员）
+                                if (isLateOrEarly && !isInProgress && canModifyCompleted) {
+                                    editingCompleted = rec
+                                    return@clickable
+                                }
+                                // 正式/待审批请假学生：点名员与学生管理员严格只读不可修改，点击弹出「请假与去向详情」
                                 if (isOnLeave) {
                                     inspectingLeaveRecord = rec
                                     return@clickable
@@ -909,8 +946,8 @@ fun RollCallOperationScreen(rollCallId: Int, onBack: () -> Unit) {
                                         )
                                         if (isOnLeave) {
                                             Icon(
-                                                Icons.Rounded.Lock,
-                                                contentDescription = "请假已锁定",
+                                                if (isLateOrEarly) Icons.Rounded.Schedule else Icons.Rounded.Lock,
+                                                contentDescription = if (isLateOrEarly) "迟到或早退" else "请假已锁定",
                                                 tint = tileColor,
                                                 modifier = Modifier.size(if (compact) 11.dp else 13.dp)
                                             )
@@ -1096,6 +1133,36 @@ fun RollCallOperationScreen(rollCallId: Int, onBack: () -> Unit) {
                             }
                         }
                     ) { Text("标记为已到") }
+
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFD97706)),
+                        onClick = {
+                            editingCompleted = null
+                            scope.launch {
+                                error = null
+                                runCatching {
+                                    repo.updateRollCallRecord(rollCallId, rec.id, "late", lateLeaveType?.id)
+                                    load()
+                                }.onFailure { error = it.localizedMessage }
+                            }
+                        }
+                    ) { Text("标记为迟到") }
+
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFEA580C)),
+                        onClick = {
+                            editingCompleted = null
+                            scope.launch {
+                                error = null
+                                runCatching {
+                                    repo.updateRollCallRecord(rollCallId, rec.id, "early_leave", earlyLeaveType?.id)
+                                    load()
+                                }.onFailure { error = it.localizedMessage }
+                            }
+                        }
+                    ) { Text("标记为早退") }
 
                     OutlinedButton(
                         modifier = Modifier.fillMaxWidth(),

@@ -475,4 +475,80 @@ class RollCallSyncTest extends TestCase
         $this->assertSame('上午', $matchedSlotResult['option_label']);
         $this->assertSame('上午', $matchedSlotResult['display_label']);
     }
+
+    public function test_roll_call_access_modify_and_late_early_lock_permissions_for_class_admin_and_roll_call_admin(): void
+    {
+        $classAdmin = (object) [
+            'id' => 10,
+            'role' => 'student',
+            'student' => (object) ['id' => 101, 'class_id' => 5, 'is_class_admin' => true],
+        ];
+        $regularAdmin = (object) [
+            'id' => 11,
+            'role' => 'student',
+            'student' => (object) ['id' => 102, 'class_id' => 5, 'is_class_admin' => false],
+        ];
+        $otherClassAdmin = (object) [
+            'id' => 12,
+            'role' => 'student',
+            'student' => (object) ['id' => 103, 'class_id' => 6, 'is_class_admin' => true],
+        ];
+
+        $teacherRollCall = new RollCall();
+        $teacherRollCall->setRawAttributes(['id' => 601, 'class_id' => 5, 'created_by' => 1, 'roll_call_type_id' => 10], true);
+
+        $regularOwnRollCall = new RollCall();
+        $regularOwnRollCall->setRawAttributes(['id' => 602, 'class_id' => 5, 'created_by' => 11, 'roll_call_type_id' => 10], true);
+
+        $regularAdminRecord = new RollCallAdmin();
+        $regularAdminRecord->setRawAttributes([
+            'id' => 1,
+            'student_id' => 102,
+            'class_id' => 5,
+            'is_active' => true,
+            'can_modify_records' => false,
+            'roll_call_type_ids' => json_encode([10]),
+        ], true);
+
+        // 1. 班级学生管理员可查看并修改本班所有点名（包括班主任或普通点名员发起的点名），严禁跨班
+        $this->assertTrue(RollCallController::canStudentAccessRollCall($classAdmin, $teacherRollCall));
+        $this->assertTrue(RollCallController::canStudentAccessRollCall($classAdmin, $regularOwnRollCall));
+        $this->assertTrue(RollCallController::canStudentModifyRollCallRecords($classAdmin, $teacherRollCall, null));
+        $this->assertTrue(RollCallController::canStudentModifyRollCallRecords($classAdmin, $regularOwnRollCall, null));
+        $this->assertFalse(RollCallController::canStudentAccessRollCall($otherClassAdmin, $teacherRollCall));
+        $this->assertFalse(RollCallController::canStudentModifyRollCallRecords($otherClassAdmin, $teacherRollCall, null));
+
+        // 2. 普通点名员仅可查看并修改自己发起的授权点名，不可查看/修改他人发起的点名
+        $this->assertTrue(RollCallController::canStudentAccessRollCall($regularAdmin, $regularOwnRollCall));
+        $this->assertTrue(RollCallController::canStudentModifyRollCallRecords($regularAdmin, $regularOwnRollCall, $regularAdminRecord));
+        $this->assertFalse(RollCallController::canStudentAccessRollCall($regularAdmin, $teacherRollCall));
+        $this->assertFalse(RollCallController::canStudentModifyRollCallRecords($regularAdmin, $teacherRollCall, $regularAdminRecord));
+
+        // 3. 记录锁定规则：正式请假与待审批请假对学生锁定；缺勤、迟到、早退允许再次调整
+        $sickType = new LeaveType();
+        $sickType->setRawAttributes(['id' => 4, 'name' => '病假', 'slug' => 'sick_leave'], true);
+        $lateType = new LeaveType();
+        $lateType->setRawAttributes(['id' => 1, 'name' => '迟到', 'slug' => 'late'], true);
+        $earlyType = new LeaveType();
+        $earlyType->setRawAttributes(['id' => 3, 'name' => '早退', 'slug' => 'early_leave'], true);
+
+        $approvedLeaveRec = $this->makeRollCallRecord(['status' => 'on_leave', 'leave_status' => 'leave']);
+        $approvedLeaveRec->setRelation('leaveType', $sickType);
+        $this->assertTrue(RollCallController::isRollCallRecordLockedForStudent($approvedLeaveRec));
+
+        $pendingLeaveRec = $this->makeRollCallRecord(['status' => 'on_leave', 'leave_status' => 'pending_leave']);
+        $pendingLeaveRec->setRelation('leaveType', $sickType);
+        $this->assertTrue(RollCallController::isRollCallRecordLockedForStudent($pendingLeaveRec));
+
+        $lateRec = $this->makeRollCallRecord(['status' => 'on_leave', 'leave_status' => 'late']);
+        $lateRec->setRelation('leaveType', $lateType);
+        $this->assertFalse(RollCallController::isRollCallRecordLockedForStudent($lateRec));
+
+        $earlyRec = $this->makeRollCallRecord(['status' => 'on_leave', 'leave_status' => 'early_leave']);
+        $earlyRec->setRelation('leaveType', $earlyType);
+        $this->assertFalse(RollCallController::isRollCallRecordLockedForStudent($earlyRec));
+
+        $absentRec = $this->makeRollCallRecord(['status' => 'absent', 'leave_status' => null]);
+        $this->assertFalse(RollCallController::isRollCallRecordLockedForStudent($absentRec));
+    }
 }

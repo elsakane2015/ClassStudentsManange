@@ -26,12 +26,25 @@ struct RollCallOperationView: View {
     private var selectableLeaveTypes: [LeaveType] {
         leaveTypes.filter { $0.isActiveFlag && $0.mappedAttendanceStatus == "leave" }
     }
+    private var lateLeaveType: LeaveType? {
+        leaveTypes.first { $0.isActiveFlag && $0.mappedAttendanceStatus == "late" }
+    }
+    private var earlyLeaveType: LeaveType? {
+        leaveTypes.first { $0.isActiveFlag && $0.mappedAttendanceStatus == "early_leave" }
+    }
 
     private var filteredRecords: [RollCallRecord] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return records.filter { rec in
-            if let f = statusFilter, rec.status != f {
-                return false
+            if let f = statusFilter {
+                switch f {
+                case "on_leave":
+                    if !(rec.status == "on_leave" && !rec.isLateOrEarlyLeave) { return false }
+                case "late_early":
+                    if !rec.isLateOrEarlyLeave { return false }
+                default:
+                    if rec.status != f { return false }
+                }
             }
             guard !q.isEmpty else { return true }
             let name = (rec.student?.name ?? "").lowercased()
@@ -44,6 +57,7 @@ struct RollCallOperationView: View {
         switch statusFilter {
         case "present": return "已到"
         case "on_leave": return "请假"
+        case "late_early": return "迟到/早退"
         case "pending": return "未点"
         case "absent": return "缺勤"
         default: return nil
@@ -61,7 +75,8 @@ struct RollCallOperationView: View {
     }
 
     private var presentCount: Int { records.filter { $0.status == "present" }.count }
-    private var onLeaveCount: Int { records.filter { $0.status == "on_leave" }.count }
+    private var lateEarlyCount: Int { records.filter(\.isLateOrEarlyLeave).count }
+    private var onLeaveCount: Int { records.filter { $0.status == "on_leave" && !$0.isLateOrEarlyLeave }.count }
     private var absentCount: Int { records.filter { $0.status == "absent" }.count }
     private var pendingCount: Int { records.filter { $0.status == "pending" }.count }
 
@@ -93,6 +108,16 @@ struct RollCallOperationView: View {
                         isSelected: statusFilter == "on_leave"
                     ) {
                         toggleStatusFilter("on_leave")
+                    }
+                    if lateEarlyCount > 0 {
+                        SummaryChip(
+                            title: "迟到/早退",
+                            value: lateEarlyCount,
+                            color: .orange,
+                            isSelected: statusFilter == "late_early"
+                        ) {
+                            toggleStatusFilter("late_early")
+                        }
                     }
                     if isInProgress {
                         SummaryChip(
@@ -280,6 +305,12 @@ struct RollCallOperationView: View {
             Button("标记为已到") {
                 Task { await updateCompleted(targetRecord, to: "present") }
             }
+            Button("标记为迟到") {
+                Task { await updateCompleted(targetRecord, to: "late", leaveTypeId: lateLeaveType?.id) }
+            }
+            Button("标记为早退") {
+                Task { await updateCompleted(targetRecord, to: "early_leave", leaveTypeId: earlyLeaveType?.id) }
+            }
             Button("标记为缺勤", role: .destructive) {
                 Task { await updateCompleted(targetRecord, to: "absent") }
             }
@@ -361,7 +392,13 @@ struct RollCallOperationView: View {
     }
 
     private func handleTap(_ record: RollCallRecord) {
-        // 请假/考勤标记学生：点名员严格只读不可修改，统一弹出「请假与去向详情」查看完整事由/备注
+        // 迟到/早退记录在已完成且当前用户有修改权限时，点击直接弹出修改菜单以便随时调整（班主任/班级管理员/发起点名员）
+        if record.isLateOrEarlyLeave && !isInProgress && canModifyCompleted {
+            editingCompletedRecord = record
+            return
+        }
+
+        // 正式或待审批请假学生：点名员/学生管理员严格只读不可修改，统一弹出「请假与去向详情」查看完整事由/备注
         if record.status == "on_leave" {
             inspectingLeaveRecord = record
             return
@@ -505,7 +542,7 @@ private struct RollCallStudentTile: View {
     private var tileColor: Color {
         switch record.status {
         case "present": return .green
-        case "on_leave": return record.isPendingApprovalLeave ? .orange : .blue
+        case "on_leave": return (record.isLateOrEarlyLeave || record.isPendingApprovalLeave) ? .orange : .blue
         case "absent": return .red
         default: return .gray
         }
@@ -523,7 +560,7 @@ private struct RollCallStudentTile: View {
     private var watermarkColor: Color {
         switch record.status {
         case "present": return Color.white.opacity(0.26)
-        case "on_leave": return (record.isPendingApprovalLeave ? Color.orange : Color.blue).opacity(0.18)
+        case "on_leave": return ((record.isLateOrEarlyLeave || record.isPendingApprovalLeave) ? Color.orange : Color.blue).opacity(0.18)
         case "absent": return Color.red.opacity(0.22)
         default: return SCTheme.primary.opacity(0.16)
         }
@@ -552,7 +589,7 @@ private struct RollCallStudentTile: View {
                             .minimumScaleFactor(0.8)
                         if record.status == "on_leave" {
                             Spacer(minLength: 2)
-                            Image(systemName: "lock.fill")
+                            Image(systemName: record.isLateOrEarlyLeave ? "clock.fill" : "lock.fill")
                                 .font(.system(size: compact ? 9 : 10))
                                 .foregroundStyle(tileColor)
                         }

@@ -1744,6 +1744,7 @@ data class RollCallRecord(
     val studentNo: String?,
     val status: String, // pending, present, absent, on_leave
     val leaveTypeName: String?,
+    val leaveTypeSlug: String? = null,
     val leaveDetail: String? = null,
     val leaveStatus: String? = null,
     val markedAt: String?,
@@ -1758,28 +1759,48 @@ data class RollCallRecord(
             return if (trimmed.all { it.isDigit() }) "0$trimmed" else trimmed
         }
 
+    val isLate: Boolean
+        get() = status == "on_leave" && (leaveStatus == "late" || leaveTypeSlug == "late")
+
+    val isEarlyLeave: Boolean
+        get() = status == "on_leave" && (leaveStatus == "early_leave" || leaveTypeSlug == "early_leave")
+
+    val isLateOrEarlyLeave: Boolean
+        get() = isLate || isEarlyLeave
+
     val isPendingApprovalLeave: Boolean
-        get() = leaveStatus == "pending_leave" || (leaveDetail?.contains("待审批") == true)
+        get() = !isLateOrEarlyLeave && (leaveStatus == "pending_leave" || (leaveDetail?.contains("待审批") == true))
 
     val leaveTitleText: String
-        get() = leaveTypeName?.takeIf { it.isNotBlank() } ?: "请假"
+        get() = leaveTypeName?.takeIf { it.isNotBlank() } ?: when {
+            isLate -> "迟到"
+            isEarlyLeave -> "早退"
+            else -> "请假"
+        }
 
     val leaveDetailDisplayText: String
         get() = leaveDetail?.trim()?.takeIf { it.isNotEmpty() } ?: leaveTitleText
 
     val leaveStatusSummaryText: String
-        get() = if (isPendingApprovalLeave) "待审批请假（学生已申请，等待班主任审批）" else "已生效请假 / 考勤标记"
+        get() = when {
+            isLate -> "迟到记录（可在点名页再次调整状态）"
+            isEarlyLeave -> "早退记录（可在点名页再次调整状态）"
+            isPendingApprovalLeave -> "待审批请假（学生已申请，等待班主任审批）"
+            else -> "已生效请假 / 考勤标记"
+        }
 
     companion object {
         fun fromJson(o: JsonObject): RollCallRecord {
             val st = o.objOrNull("student")
+            val lt = o.objOrNull("leave_type")
             return RollCallRecord(
                 id = o.intVal("id"),
                 studentId = o.intVal("student_id"),
                 studentName = st?.objOrNull("user")?.str("name") ?: "学生 #${o.intVal("student_id")}",
                 studentNo = st?.str("student_no"),
                 status = o.str("status") ?: "pending",
-                leaveTypeName = o.objOrNull("leave_type")?.str("name"),
+                leaveTypeName = lt?.str("name"),
+                leaveTypeSlug = lt?.str("slug"),
                 leaveDetail = o.str("leave_detail"),
                 leaveStatus = o.str("leave_status"),
                 markedAt = o.str("marked_at"),

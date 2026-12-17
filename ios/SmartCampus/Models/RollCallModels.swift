@@ -209,16 +209,35 @@ struct RollCallRecord: Decodable, Identifiable, Hashable {
         case leaveType = "leave_type"
     }
 
+    /// 是否为迟到记录
+    var isLate: Bool {
+        status == "on_leave" && (leaveStatus == "late" || leaveType?.slug == "late")
+    }
+
+    /// 是否为早退记录
+    var isEarlyLeave: Bool {
+        status == "on_leave" && (leaveStatus == "early_leave" || leaveType?.slug == "early_leave")
+    }
+
+    /// 是否为迟到或早退记录（区别于正式请假，允许班主任/班级管理员/发起点名员继续修改）
+    var isLateOrEarlyLeave: Bool {
+        isLate || isEarlyLeave
+    }
+
     /// 是否为学生已提交、尚未审批的请假申请
     var isPendingApprovalLeave: Bool {
+        if isLateOrEarlyLeave { return false }
         if leaveStatus == "pending_leave" { return true }
         if let detail = leaveDetail, detail.contains("待审批") { return true }
         return false
     }
 
-    /// 卡片状态主标题（如「病假」「特殊」「请假」）
+    /// 卡片状态主标题（如「迟到」「早退」「病假」「特殊」「请假」）
     var leaveTitleText: String {
-        leaveType?.name ?? "请假"
+        if let name = leaveType?.name, !name.isEmpty { return name }
+        if isLate { return "迟到" }
+        if isEarlyLeave { return "早退" }
+        return "请假"
     }
 
     /// 完整的请假去向/事由备注文本
@@ -229,7 +248,9 @@ struct RollCallRecord: Decodable, Identifiable, Hashable {
 
     /// 审批状态说明
     var leaveStatusSummaryText: String {
-        isPendingApprovalLeave ? "待审批请假（学生已申请，等待班主任审批）" : "已生效请假 / 考勤标记"
+        if isLate { return "迟到记录（可在点名页再次调整状态）" }
+        if isEarlyLeave { return "早退记录（可在点名页再次调整状态）" }
+        return isPendingApprovalLeave ? "待审批请假（学生已申请，等待班主任审批）" : "已生效请假 / 考勤标记"
     }
 }
 
