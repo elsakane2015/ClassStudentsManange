@@ -936,17 +936,51 @@ fun LeaveRequestFormScreen(user: User) {
             // 3. Dynamic Leave Type Config
             selectedType?.let { lt ->
                 when (lt.inputType) {
-                    "duration_select" -> if (lt.options.isNotEmpty()) {
-                        SCCard {
-                            Text("时长选项", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                            Spacer(Modifier.height(8.dp))
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                lt.options.forEach { opt ->
-                                    FilterChip(
-                                        selected = selectedOptionKey == opt.key,
-                                        onClick = { selectedOptionKey = if (selectedOptionKey == opt.key) "" else opt.key },
-                                        label = { Text(opt.label) }
-                                    )
+                    "duration_select" -> {
+                        val validOptions = lt.options.filter { opt ->
+                            if (opt.key.startsWith("time_slot_")) {
+                                val slotId = opt.key.removePrefix("time_slot_").toIntOrNull()
+                                if (slotId != null && timeSlots.any { it.id == slotId }) return@filter true
+                                val trimmedLabel = opt.label.trim()
+                                selectablePeriods.any { it.name.trim() == trimmedLabel }
+                            } else {
+                                true
+                            }
+                        }
+                        if (validOptions.isNotEmpty()) {
+                            SCCard {
+                                Text("时长选项", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                Spacer(Modifier.height(8.dp))
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    validOptions.forEach { opt ->
+                                        FilterChip(
+                                            selected = selectedOptionKey == opt.key,
+                                            onClick = {
+                                                if (selectedOptionKey == opt.key) {
+                                                    selectedOptionKey = ""
+                                                    selectedSlotId = null
+                                                    selectedPeriodIds = emptySet()
+                                                } else {
+                                                    selectedOptionKey = opt.key
+                                                    if (opt.key.startsWith("time_slot_")) {
+                                                        val slotId = opt.key.removePrefix("time_slot_").toIntOrNull()
+                                                        val validIds = selectablePeriods.map { it.id }.toSet()
+                                                        val matchedSlot = slotId?.let { id -> timeSlots.firstOrNull { it.id == id } }
+                                                        if (matchedSlot != null) {
+                                                            selectedSlotId = matchedSlot.id
+                                                            selectedPeriodIds = matchedSlot.periodIds.filter { it in validIds }.toSet()
+                                                        } else {
+                                                            val trimmedLabel = opt.label.trim()
+                                                            val matchedPeriod = selectablePeriods.firstOrNull { it.name.trim() == trimmedLabel }
+                                                            selectedSlotId = null
+                                                            selectedPeriodIds = if (matchedPeriod != null) setOf(matchedPeriod.id) else emptySet()
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            label = { Text(opt.label) }
+                                        )
+                                    }
                                 }
                             }
                         }

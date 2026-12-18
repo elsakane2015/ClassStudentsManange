@@ -464,6 +464,49 @@ class LeaveRequestController extends Controller
                     $matchedTimeSlot = $timeSlot;
                     $isCustomSelection = false;
                 }
+            } elseif (empty($periodIds)) {
+                // 兼容历史失效时段选项（例如 time_slot_6 已被删除但仍残留在 leave_types.input_config.options 中，如「早读」）：
+                // 按选项 label 兜底匹配本校同名活跃时段或同名节次，避免静默落库为 period_id = NULL（全天请假）
+                $optionKey = (string) ($details['option'] ?? "time_slot_{$timeSlotId}");
+                $leaveTypeConfig = is_string($leaveType?->input_config)
+                    ? (json_decode($leaveType->input_config, true) ?: [])
+                    : (is_array($leaveType?->input_config) ? $leaveType->input_config : []);
+                $attendancePeriodsJson = \App\Models\SystemSetting::where('key', 'attendance_periods')->value('value');
+                $attendancePeriodsList = $attendancePeriodsJson ? (json_decode($attendancePeriodsJson, true) ?: []) : [];
+                $activeSlotsArray = \App\Models\TimeSlot::where('school_id', $student->school_id)
+                    ->where('is_active', true)
+                    ->orderBy('sort_order')
+                    ->orderBy('id')
+                    ->get()
+                    ->map(fn ($s) => [
+                        'id' => (int) $s->id,
+                        'name' => (string) $s->name,
+                        'period_ids' => $effectiveSlotPeriodsResolver($s),
+                    ])
+                    ->all();
+
+                $orphanResolved = self::resolveOrphanOptionPeriodIds(
+                    $optionKey,
+                    $leaveTypeConfig['options'] ?? [],
+                    $attendancePeriodsList,
+                    $activeSlotsArray,
+                    (bool) $student->is_boarding
+                );
+                if (!empty($orphanResolved['period_ids'])) {
+                    $periodIds = $orphanResolved['period_ids'];
+                    if (!empty($orphanResolved['matched_slot'])) {
+                        $matchedTimeSlot = \App\Models\TimeSlot::find($orphanResolved['matched_slot']['id']);
+                        $isCustomSelection = ($matchedTimeSlot === null);
+                    } else {
+                        $isCustomSelection = true;
+                    }
+                    \Log::info('Resolved orphan time_slot option to periods', [
+                        'option_key' => $optionKey,
+                        'option_label' => $orphanResolved['option_label'] ?? null,
+                        'period_ids' => $periodIds,
+                        'matched_slot_id' => $matchedTimeSlot?->id,
+                    ]);
+                }
             }
         } elseif (!empty($periodIds) && empty($details['text'])) {
             $userPeriods = array_values(array_unique(array_map('intval', $periodIds)));
@@ -1381,6 +1424,68 @@ class LeaveRequestController extends Controller
         }
 
         return null;
+    }
+
+    /**
+     * Resolve an orphaned time_slot option (e.g. "time_slot_6" with label "早读" after TimeSlot #6 was deleted)
+     * back to concrete period_ids so requests from older clients never silently degrade into full-day (period_id=NULL) leaves.
+     */
+    public static function resolveOrphanOptionPeriodIds(
+        string $optionKey,
+        array $leaveTypeOptions,
+        array $attendancePeriods,
+        array $activeTimeSlots,
+        bool $isBoarding
+    ): array {
+        $optionLabel = null;
+        foreach ($leaveTypeOptions as $opt) {
+            if (!is_array($opt)) {
+                continue;
+            }
+            if ((string) ($opt['key'] ?? '') === $optionKey) {
+                $lbl = trim((string) ($opt['label'] ?? ''));
+                if ($lbl !== '') {
+                    $optionLabel = $lbl;
+                }
+                break;
+            }
+        }
+
+        if ($optionLabel === null) {
+            return ['period_ids' => [], 'matched_slot' => null, 'option_label' => null];
+        }
+
+        // 1. 优先匹配本校同名活跃时段
+        foreach ($activeTimeSlots as $slot) {
+            if (trim((string) ($slot['name'] ?? '')) === $optionLabel && !empty($slot['period_ids'])) {
+                $ids = array_values(array_unique(array_map('intval', $slot['period_ids'])));
+                sort($ids);
+                return [
+                    'period_ids' => $ids,
+                    'matched_slot' => ['id' => (int) $slot['id'], 'name' => (string) $slot['name']],
+                    'option_label' => $optionLabel,
+                ];
+            }
+        }
+
+        // 2. 匹配系统配置中的同名活跃节次（例如「早读」-> period_id = 1）
+        foreach ($attendancePeriods as $period) {
+            if (!is_array($period) || !($period['is_active'] ?? true)) {
+                continue;
+            }
+            if (($period['audience_scope'] ?? 'all') === 'boarding' && !$isBoarding) {
+                continue;
+            }
+            if (trim((string) ($period['name'] ?? '')) === $optionLabel && isset($period['id'])) {
+                return [
+                    'period_ids' => [(int) $period['id']],
+                    'matched_slot' => null,
+                    'option_label' => $optionLabel,
+                ];
+            }
+        }
+
+        return ['period_ids' => [], 'matched_slot' => null, 'option_label' => $optionLabel];
     }
 
     /**

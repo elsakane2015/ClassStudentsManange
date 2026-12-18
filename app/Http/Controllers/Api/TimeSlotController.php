@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\LeaveType;
 use App\Models\TimeSlot;
 use Illuminate\Http\Request;
 
@@ -87,7 +88,37 @@ class TimeSlotController extends Controller
             return response()->json(['error' => 'Unauthorized'], 403);
         }
 
+        $deletedId = (int) $timeSlot->id;
+        $schoolId = $timeSlot->school_id;
         $timeSlot->delete();
+
+        // 同步清理本校请假类型 input_config.options 中指向已删除时段的失效选项，防止客户端展示僵尸选项
+        $leaveTypes = LeaveType::where('school_id', $schoolId)
+            ->where('input_type', 'duration_select')
+            ->get();
+        foreach ($leaveTypes as $lt) {
+            $cfg = is_string($lt->input_config) ? json_decode($lt->input_config, true) : $lt->input_config;
+            if (!is_array($cfg) || empty($cfg['options']) || !is_array($cfg['options'])) {
+                continue;
+            }
+            $filtered = array_values(array_filter($cfg['options'], function ($opt) use ($deletedId) {
+                if (!is_array($opt)) {
+                    return true;
+                }
+                if (isset($opt['time_slot_id']) && (int) $opt['time_slot_id'] === $deletedId) {
+                    return false;
+                }
+                if ((string) ($opt['key'] ?? '') === "time_slot_{$deletedId}") {
+                    return false;
+                }
+                return true;
+            }));
+            if (count($filtered) !== count($cfg['options'])) {
+                $cfg['options'] = $filtered;
+                $lt->update(['input_config' => $cfg]);
+            }
+        }
+
         return response()->json(['message' => 'Deleted']);
     }
 }

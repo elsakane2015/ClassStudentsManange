@@ -381,6 +381,36 @@ class RollCallAttendanceSyncService
             }
         }
 
+        // 兜底历史失效时段选项（例如 time_slot_6 对应 label「早读」）：从 leaveType.input_config.options 反查节次
+        $optionKey = isset($details['option']) && is_string($details['option']) ? trim($details['option']) : '';
+        if ($optionKey !== '') {
+            $record->loadMissing('leaveType');
+            $config = $record->leaveType?->input_config;
+            if (is_string($config)) {
+                $config = json_decode($config, true) ?: [];
+            }
+            $options = is_array($config) ? ($config['options'] ?? []) : [];
+            $optionLabel = null;
+            foreach ($options as $opt) {
+                if (is_array($opt) && (string) ($opt['key'] ?? '') === $optionKey) {
+                    $lbl = trim((string) ($opt['label'] ?? ''));
+                    if ($lbl !== '') {
+                        $optionLabel = $lbl;
+                    }
+                    break;
+                }
+            }
+            if ($optionLabel !== null) {
+                $periodsJson = \App\Models\SystemSetting::where('key', 'attendance_periods')->value('value');
+                $periodsConfig = $periodsJson ? (json_decode($periodsJson, true) ?: []) : [];
+                foreach ($periodsConfig as $p) {
+                    if (is_array($p) && trim((string) ($p['name'] ?? '')) === $optionLabel && isset($p['id'])) {
+                        return [(int) $p['id']];
+                    }
+                }
+            }
+        }
+
         return [];
     }
 

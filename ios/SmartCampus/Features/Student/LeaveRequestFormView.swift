@@ -319,6 +319,11 @@ struct LeaveRequestFormView: View {
                 guard !newItems.isEmpty else { return }
                 Task { await handlePickedPhotos(newItems) }
             }
+            .onChange(of: selectedOptionKey) { _, newKey in
+                if let lt = selectedLeaveType {
+                    applySelectedOption(newKey, for: lt)
+                }
+            }
             .sheet(isPresented: $showCamera) {
                 CameraImagePicker { image in
                     Task { await uploadUIImage(image) }
@@ -335,15 +340,48 @@ struct LeaveRequestFormView: View {
         }
     }
 
+    private func filteredOptions(for lt: LeaveType) -> [LeaveTypeOption] {
+        lt.options.filter { opt in
+            if opt.key.hasPrefix("time_slot_"),
+               let slotId = Int(opt.key.replacingOccurrences(of: "time_slot_", with: "")) {
+                if timeSlots.contains(where: { $0.id == slotId }) {
+                    return true
+                }
+                let trimmedLabel = opt.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                return allSelectablePeriods.contains { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedLabel }
+            }
+            return true
+        }
+    }
+
+    private func applySelectedOption(_ key: String, for lt: LeaveType) {
+        guard !key.isEmpty else { return }
+        if key.hasPrefix("time_slot_"),
+           let slotId = Int(key.replacingOccurrences(of: "time_slot_", with: "")) {
+            let allowedIds = Set(allSelectablePeriods.map(\.id))
+            if let slot = timeSlots.first(where: { $0.id == slotId }) {
+                selectedTimeSlotId = slot.id
+                selectedPeriodIds = Set((slot.periodIds ?? []).filter { allowedIds.contains($0) })
+            } else if let opt = lt.options.first(where: { $0.key == key }) {
+                let trimmedLabel = opt.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let matchedPeriod = allSelectablePeriods.first(where: { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedLabel }) {
+                    selectedTimeSlotId = nil
+                    selectedPeriodIds = [matchedPeriod.id]
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private func dynamicConfigSection(for lt: LeaveType) -> some View {
         switch lt.inputType {
         case "duration_select":
-            if !lt.options.isEmpty {
+            let visibleOptions = filteredOptions(for: lt)
+            if !visibleOptions.isEmpty {
                 Section("时长选项") {
                     Picker("选择时长", selection: $selectedOptionKey) {
                         Text("按节次/默认").tag("")
-                        ForEach(lt.options) { opt in
+                        ForEach(visibleOptions) { opt in
                             Text(opt.label).tag(opt.key)
                         }
                     }

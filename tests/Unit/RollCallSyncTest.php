@@ -551,4 +551,55 @@ class RollCallSyncTest extends TestCase
         $absentRec = $this->makeRollCallRecord(['status' => 'absent', 'leave_status' => null]);
         $this->assertFalse(RollCallController::isRollCallRecordLockedForStudent($absentRec));
     }
+
+    public function test_resolve_orphan_time_slot_option_maps_deleted_morning_reading_slot_to_concrete_period(): void
+    {
+        // 还原崔若涵 2026-12-18 真实场景：time_slot_6 已被删除，但病假 options 仍残留 {"key":"time_slot_6","label":"早读"}
+        $leaveTypeOptions = [
+            ['key' => 'time_slot_1', 'label' => '早操', 'time_slot_id' => 1],
+            ['key' => 'time_slot_6', 'label' => '早读'],
+        ];
+        $attendancePeriods = [
+            ['id' => 1, 'name' => '早读', 'is_active' => true, 'audience_scope' => 'all'],
+            ['id' => 2, 'name' => '早操', 'is_active' => true, 'audience_scope' => 'all'],
+            ['id' => 10, 'name' => '夜自习', 'is_active' => true, 'audience_scope' => 'boarding'],
+        ];
+        $activeTimeSlots = [
+            ['id' => 1, 'name' => '早操', 'period_ids' => [2]],
+            ['id' => 2, 'name' => '上午', 'period_ids' => [1, 2, 3, 4, 5]],
+        ];
+
+        $resolved = LeaveRequestController::resolveOrphanOptionPeriodIds(
+            'time_slot_6',
+            $leaveTypeOptions,
+            $attendancePeriods,
+            $activeTimeSlots,
+            false
+        );
+
+        $this->assertSame([1], $resolved['period_ids']);
+        $this->assertNull($resolved['matched_slot']);
+        $this->assertSame('早读', $resolved['option_label']);
+
+        // 若选项 label 同名对应某个活跃时段（如「上午」），优先匹配时段
+        $slotMatched = LeaveRequestController::resolveOrphanOptionPeriodIds(
+            'time_slot_99',
+            [['key' => 'time_slot_99', 'label' => '上午']],
+            $attendancePeriods,
+            $activeTimeSlots,
+            false
+        );
+        $this->assertSame([1, 2, 3, 4, 5], $slotMatched['period_ids']);
+        $this->assertSame(['id' => 2, 'name' => '上午'], $slotMatched['matched_slot']);
+
+        // 非住宿生严禁命中 boarding 专属节次（夜自习）
+        $boardingOnly = LeaveRequestController::resolveOrphanOptionPeriodIds(
+            'time_slot_88',
+            [['key' => 'time_slot_88', 'label' => '夜自习']],
+            $attendancePeriods,
+            $activeTimeSlots,
+            false
+        );
+        $this->assertSame([], $boardingOnly['period_ids']);
+    }
 }
